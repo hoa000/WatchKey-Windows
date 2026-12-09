@@ -7,6 +7,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\watchkey-flat.ico</ApplicationIcon>
     <AssemblyName>WatchKeyManager</AssemblyName>
     <RootNamespace>WatchKeyManager</RootNamespace>
     <Version>1.0.0</Version>
@@ -16,4 +17,9 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WPF-UI" Version="3.0.5" />
+    <Resource Include="Assets\watchkey-flat.png" />
+    <Resource Include="Assets\watchkey-flat.ico" />
+  </ItemGroup>
 </Project>

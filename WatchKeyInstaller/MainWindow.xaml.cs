@@ -5,12 +5,12 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
-using System.Windows.Interop;
 using Microsoft.Win32;
+using Wpf.Ui.Controls;
 
 namespace WatchKeyInstaller;
 
-public partial class MainWindow : Window
+public partial class MainWindow : FluentWindow
 {
     private const string ServiceName = "WatchKeyService";
     private const string InstallDir = @"C:\Program Files\WatchKey";
@@ -21,24 +21,10 @@ public partial class MainWindow : Window
     private readonly bool _uninstallMode;
     private bool _finished;
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
     public MainWindow(bool uninstallMode)
     {
         InitializeComponent();
         _uninstallMode = uninstallMode;
-
-        SourceInitialized += (_, _) =>
-        {
-            try
-            {
-                var hwnd = new WindowInteropHelper(this).Handle;
-                int dark = 1; DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-                int corner = 2; DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int));
-            }
-            catch { }
-        };
 
         if (_uninstallMode)
         {
@@ -104,7 +90,7 @@ public partial class MainWindow : Window
             string msg = $"操作失败：{ex.Message}";
             if (_uninstallMode) LblUninstallLog.Text = msg;
             else LblInstallLog.Text = msg;
-            MessageBox.Show(msg, "WatchKey 安装程序", MessageBoxButton.OK, MessageBoxImage.Error);
+            System.Windows.MessageBox.Show(msg, "WatchKey 安装程序", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
             BtnAction.IsEnabled = true;
             BtnClose.IsEnabled = true;
         }

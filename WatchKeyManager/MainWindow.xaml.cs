@@ -2,32 +2,45 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
-using System.Windows.Interop;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Wpf.Ui;
+using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
 using Color = System.Windows.Media.Color;
 using Forms = System.Windows.Forms;
 
 namespace WatchKeyManager;
 
-public partial class MainWindow : Window
+public partial class MainWindow : FluentWindow
 {
     private readonly DispatcherTimer _pollTimer;
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly Forms.ToolStripMenuItem _trayAutoLockItem;
+    private readonly SnackbarService _snackbarService;
+    private readonly ContentDialogService _dialogService;
+
     private WatchKeyConfig _cfg = new();
+    private WatchKeyLiveStatus? _lastLive;
     private bool _loadingUi = true;
     private bool _reallyExit;
+    private bool _lastTrayConnected;
 
     public MainWindow(bool startMinimized)
     {
         InitializeComponent();
 
-        TxtVaultUser.Text = Environment.UserName;
-        LoadConfigToUi();
-        ChkAutoStart.IsChecked = WatchKeyBackend.IsAutoStartEnabled();
+        _snackbarService = new SnackbarService();
+        _snackbarService.SetSnackbarPresenter(RootSnackbar);
+        _dialogService = new ContentDialogService();
+        _dialogService.SetDialogHost(RootContentDialog);
 
-        // System Tray
+        LoadConfigToUi();
+        TglAutoStart.IsChecked = WatchKeyBackend.IsAutoStartEnabled();
+        TglCpReg.IsChecked = WatchKeyBackend.IsCredentialProviderRegistered();
+
+        // System Tray (monochrome transparent single-line icon)
         _trayIcon = new Forms.NotifyIcon
         {
             Text = "WatchKey for Windows",
@@ -35,13 +48,15 @@ public partial class MainWindow : Window
             Visible = true
         };
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 WatchKey 面板", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("打开 WatchKey 设置", null, (_, _) => ShowMainWindow());
         menu.Items.Add(new Forms.ToolStripSeparator());
         _trayAutoLockItem = new Forms.ToolStripMenuItem("离开自动锁屏") { CheckOnClick = true, Checked = _cfg.AutoLock };
         _trayAutoLockItem.Click += (_, _) =>
         {
             _cfg.AutoLock = _trayAutoLockItem.Checked;
-            ChkQuickAutoLock.IsChecked = _cfg.AutoLock;
+            _loadingUi = true;
+            TglAutoLock.IsChecked = _cfg.AutoLock;
+            _loadingUi = false;
             SaveConfigAndRestartSilent("已切换离开自动锁屏");
         };
         menu.Items.Add(_trayAutoLockItem);
@@ -56,12 +71,6 @@ public partial class MainWindow : Window
         });
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
-
-        SourceInitialized += (_, _) =>
-        {
-            var hwnd = new WindowInteropHelper(this).Handle;
-            WatchKeyBackend.ApplyWin11Styling(hwnd, true);
-        };
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _pollTimer.Tick += (_, _) => RefreshLiveState();
@@ -96,13 +105,12 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
-    private void ShowToast(string message, bool isError = false)
+    private void Notify(string title, string message, ControlAppearance appearance = ControlAppearance.Success)
     {
-        ToastText.Text = message;
-        ToastBar.Background = new SolidColorBrush(isError ? Color.FromRgb(76, 29, 36) : Color.FromRgb(29, 53, 43));
-        ToastBar.BorderBrush = new SolidColorBrush(isError ? Color.FromRgb(127, 45, 56) : Color.FromRgb(46, 107, 82));
-        ToastText.Foreground = new SolidColorBrush(isError ? Color.FromRgb(252, 165, 165) : Color.FromRgb(167, 243, 208));
-        ToastBar.Visibility = Visibility.Visible;
+        var icon = appearance == ControlAppearance.Danger
+            ? SymbolRegular.ErrorCircle24
+            : SymbolRegular.CheckmarkCircle24;
+        _snackbarService.Show(title, message, appearance, new SymbolIcon(icon), TimeSpan.FromSeconds(2.5));
     }
 
     private void LoadConfigToUi()
@@ -110,129 +118,139 @@ public partial class MainWindow : Window
         _loadingUi = true;
         _cfg = WatchKeyBackend.LoadConfig();
 
-        TxtBtAddr.Text = _cfg.WatchBtAddr;
-        SldNearRssi.Value = _cfg.NearRssi;
-        SldPreRssi.Value = _cfg.PreconnectRssi;
-        SldFarRssi.Value = _cfg.FarRssi;
-        SldNearSamples.Value = _cfg.NearSamples;
-        SldFarSamples.Value = _cfg.FarSamples;
-        SldFarTimeout.Value = _cfg.FarTimeoutSec;
-        SldLockGrace.Value = _cfg.LockGraceSec;
-        SldPostLock.Value = _cfg.PostLockCooldownSec;
-        SldRetryCooldown.Value = _cfg.RetryCooldownSec;
-        SldGrantTtl.Value = _cfg.GrantTtlSec;
-        SldMaxRtt.Value = _cfg.MaxRttMs;
-        ChkQuickAutoLock.IsChecked = _cfg.AutoLock;
-        ChkQuickAutoSubmit.IsChecked = _cfg.AutoSubmit;
+        TglAutoLock.IsChecked = _cfg.AutoLock;
+        TglAutoSubmit.IsChecked = _cfg.AutoSubmit;
+        NumHomePostLock.Value = _cfg.PostLockCooldownSec;
 
-        UpdateSliderLabels();
+        SldNear.Value = _cfg.NearRssi;
+        NumNear.Value = _cfg.NearRssi;
+        SldPre.Value = _cfg.PreconnectRssi;
+        NumPre.Value = _cfg.PreconnectRssi;
+        SldFar.Value = _cfg.FarRssi;
+        NumFar.Value = _cfg.FarRssi;
+
+        TxtBtAddr.Text = _cfg.WatchBtAddr;
+        NumNearSamples.Value = _cfg.NearSamples;
+        NumFarSamples.Value = _cfg.FarSamples;
+        NumLockGrace.Value = _cfg.LockGraceSec;
+        NumFarTimeout.Value = _cfg.FarTimeoutSec;
+        NumRetryCooldown.Value = _cfg.RetryCooldownSec;
+        NumGrantTtl.Value = _cfg.GrantTtlSec;
+        NumMaxRtt.Value = _cfg.MaxRttMs;
+
+        UpdatePresetHighlight();
+        PendingBar.Visibility = Visibility.Collapsed;
         _loadingUi = false;
     }
 
-    private void UpdateSliderLabels()
+    private void UpdatePresetHighlight()
     {
-        if (ValMaxRtt == null || SldMaxRtt == null || LblThresholdSummary == null) return;
-        ValNearRssi.Text = $"{(int)SldNearRssi.Value} dBm";
-        ValPreRssi.Text = $"{(int)SldPreRssi.Value} dBm";
-        ValFarRssi.Text = $"{(int)SldFarRssi.Value} dBm";
-        ValPostLock.Text = $"{(int)SldPostLock.Value} s";
-        ValLockGrace.Text = $"{(int)SldLockGrace.Value} s";
-        ValNearSamples.Text = $"{(int)SldNearSamples.Value} 次";
-        ValFarSamples.Text = $"{(int)SldFarSamples.Value} 次";
-        ValFarTimeout.Text = $"{(int)SldFarTimeout.Value} s";
-        ValRetryCooldown.Text = $"{(int)SldRetryCooldown.Value} s";
-        ValGrantTtl.Text = $"{(int)SldGrantTtl.Value} s";
-        ValMaxRtt.Text = $"{(int)SldMaxRtt.Value} ms";
-        LblThresholdSummary.Text = $"远离 {(int)SldFarRssi.Value} | 预建连 {(int)SldPreRssi.Value} | 靠近 {(int)SldNearRssi.Value}";
+        int n = (int)Math.Round(SldNear.Value);
+        int f = (int)Math.Round(SldFar.Value);
+        BtnPresetTight.Appearance = (n == -54 && f == -72) ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnPresetBalanced.Appearance = (n == -62 && f == -80) ? ControlAppearance.Primary : ControlAppearance.Secondary;
+        BtnPresetRelaxed.Appearance = (n == -70 && f == -86) ? ControlAppearance.Primary : ControlAppearance.Secondary;
     }
 
-    private void CollectUiToConfig()
+    private void CollectDistanceAndAdvancedToConfig()
     {
+        _cfg.NearRssi = (int)Math.Round(SldNear.Value);
+        _cfg.PreconnectRssi = (int)Math.Round(SldPre.Value);
+        _cfg.FarRssi = (int)Math.Round(SldFar.Value);
         _cfg.WatchBtAddr = TxtBtAddr.Text.Trim();
-        _cfg.NearRssi = (int)SldNearRssi.Value;
-        _cfg.PreconnectRssi = (int)SldPreRssi.Value;
-        _cfg.FarRssi = (int)SldFarRssi.Value;
-        _cfg.NearSamples = (int)SldNearSamples.Value;
-        _cfg.FarSamples = (int)SldFarSamples.Value;
-        _cfg.FarTimeoutSec = (int)SldFarTimeout.Value;
-        _cfg.LockGraceSec = (int)SldLockGrace.Value;
-        _cfg.PostLockCooldownSec = (int)SldPostLock.Value;
-        _cfg.RetryCooldownSec = (int)SldRetryCooldown.Value;
-        _cfg.GrantTtlSec = (int)SldGrantTtl.Value;
-        _cfg.MaxRttMs = (int)SldMaxRtt.Value;
-        _cfg.AutoLock = ChkQuickAutoLock.IsChecked == true;
-        _cfg.AutoSubmit = ChkQuickAutoSubmit.IsChecked == true;
+        _cfg.NearSamples = (int)(NumNearSamples.Value ?? 2);
+        _cfg.FarSamples = (int)(NumFarSamples.Value ?? 4);
+        _cfg.LockGraceSec = (int)(NumLockGrace.Value ?? 3);
+        _cfg.FarTimeoutSec = (int)(NumFarTimeout.Value ?? 10);
+        _cfg.RetryCooldownSec = (int)(NumRetryCooldown.Value ?? 3);
+        _cfg.GrantTtlSec = (int)(NumGrantTtl.Value ?? 15);
+        _cfg.MaxRttMs = (int)(NumMaxRtt.Value ?? 2000);
+        _cfg.PostLockCooldownSec = (int)(NumHomePostLock.Value ?? 5);
+        _cfg.AutoLock = TglAutoLock.IsChecked == true;
+        _cfg.AutoSubmit = TglAutoSubmit.IsChecked == true;
+    }
+
+    private void UpdateSignalBars(int rssi, bool active)
+    {
+        var onBrush = new SolidColorBrush(Color.FromRgb(0, 120, 212));
+        var offBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225));
+        int level = !active ? 0 : rssi >= -55 ? 4 : rssi >= -68 ? 3 : rssi >= -80 ? 2 : 1;
+
+        SigBar1.Background = level >= 1 ? onBrush : offBrush;
+        SigBar2.Background = level >= 2 ? onBrush : offBrush;
+        SigBar3.Background = level >= 3 ? onBrush : offBrush;
+        SigBar4.Background = level >= 4 ? onBrush : offBrush;
     }
 
     private void RefreshLiveState()
     {
         var (exists, status) = WatchKeyBackend.GetServiceState();
         bool running = status == "运行中";
-        LblSvcStatus.Text = status;
-        LblSvcStatus.Foreground = new SolidColorBrush(running ? Color.FromRgb(52, 211, 153) : Color.FromRgb(248, 113, 113));
-        SideSvcText.Text = $"服务：{status}";
-        SideDot.Fill = new SolidColorBrush(running ? Color.FromRgb(52, 211, 153) : Color.FromRgb(248, 113, 113));
 
-        bool cpReg = WatchKeyBackend.IsCredentialProviderRegistered();
-        LblCpStatus.Text = cpReg ? "已注册" : "未注册";
-        LblCpStatus.Foreground = new SolidColorBrush(cpReg ? Color.FromRgb(52, 211, 153) : Color.FromRgb(251, 191, 36));
+        LblSvcBadge.Text = running ? "服务运行中" : status;
+        BadgeSvc.Background = new SolidColorBrush(running ? Color.FromRgb(230, 244, 234) : Color.FromRgb(253, 236, 234));
+        LblSvcBadge.Foreground = new SolidColorBrush(running ? Color.FromRgb(19, 115, 51) : Color.FromRgb(197, 34, 31));
+        SideStatusLine.Text = running ? "Session 0 服务运行中" : $"服务：{status}";
+        BtnToggleSvc.Content = running ? "停止" : "启动";
 
         var live = WatchKeyBackend.ReadLiveStatus();
+        _lastLive = live;
+
+        bool watchSeen = false;
         if (live != null && running)
         {
-            LblSvcDetail.Text = $"PID {live.Pid} · Session {live.SessionId} · 更新于 {live.UpdatedAt}";
+            LblHeroSub.Text = $"PID {live.Pid} · 会话 {live.SessionId} · 阈值 {_cfg.NearRssi} / {_cfg.FarRssi} dBm";
             if (live.LastSeenAgeMs >= 0 && live.LastSeenAgeMs < 15000 && live.SmoothedRssi > -120)
             {
-                LblLiveRssi.Text = $"{live.SmoothedRssi} dBm";
-                LblLiveSeen.Text = $"原始 {live.RawRssi} dBm · {live.LastSeenAgeMs / 1000.0:F1}s 前";
-                SideRssiText.Text = $"手表 RSSI: {live.SmoothedRssi} dBm";
-                BarRssi.Value = Math.Clamp(live.SmoothedRssi, -100, -30);
+                watchSeen = true;
+                LblHeroRssi.Text = $"实时信号：{live.SmoothedRssi} dBm（原始 {live.RawRssi} dBm）";
+                SideRssiValue.Text = $"{live.SmoothedRssi} dBm";
+                BarHeroRssi.Value = Math.Clamp(live.SmoothedRssi, -100, -30);
 
-                if (live.SmoothedRssi >= _cfg.NearRssi)
-                {
-                    LblSignalZone.Text = "近距区（可触发解锁）";
-                    LblSignalZone.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
-                }
-                else if (live.SmoothedRssi <= _cfg.FarRssi)
-                {
-                    LblSignalZone.Text = "远离区";
-                    LblSignalZone.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
-                }
-                else
-                {
-                    LblSignalZone.Text = "过渡区";
-                    LblSignalZone.Foreground = new SolidColorBrush(Color.FromRgb(76, 194, 255));
-                }
+                string zone = live.SmoothedRssi >= _cfg.NearRssi
+                    ? "近距区 · 可触发解锁"
+                    : live.SmoothedRssi <= _cfg.FarRssi ? "远离区" : "过渡区";
+                LblHeroZone.Text = zone;
+                SideZoneText.Text = zone;
+                LblCalibLive.Text = $"当前平滑信号：{live.SmoothedRssi} dBm（原始 {live.RawRssi} dBm）— 位于理想位置后点击右侧校准";
                 _trayIcon.Text = $"WatchKey · 运行中 ({live.SmoothedRssi} dBm)";
             }
             else
             {
-                LblLiveRssi.Text = "-- dBm";
-                LblLiveSeen.Text = live.BleStatus == 4 ? "BLE 适配器不可用" : "未检测到手表广播";
-                SideRssiText.Text = "手表未在附近";
-                BarRssi.Value = -100;
-                LblSignalZone.Text = "未检测到手表";
-                LblSignalZone.Foreground = new SolidColorBrush(Color.FromRgb(156, 163, 175));
+                LblHeroRssi.Text = "实时信号：-- dBm";
+                LblHeroZone.Text = live.BleStatus == 4 ? "蓝牙适配器不可用" : "未检测到手表广播";
+                SideRssiValue.Text = "-- dBm";
+                SideZoneText.Text = "手表未在附近";
+                BarHeroRssi.Value = -100;
+                LblCalibLive.Text = "当前未检测到手表广播，请保持手表开启广播并靠近电脑";
             }
-            LblLastRtt.Text = live.LastUnwrapRttMs > 0 ? $"最近解包 RTT: {live.LastUnwrapRttMs} ms" : "最近解包 RTT: --";
+            LblHeroRtt.Text = live.LastUnwrapRttMs > 0 ? $"最近解包：{live.LastUnwrapRttMs} ms" : "最近解包：--";
         }
         else
         {
-            LblSvcDetail.Text = exists ? "服务已停止" : "尚未安装后台服务";
-            LblLiveRssi.Text = "-- dBm";
-            LblLiveSeen.Text = "后台服务未运行";
-            SideRssiText.Text = "RSSI: -- dBm";
-            BarRssi.Value = -100;
+            LblHeroSub.Text = exists ? "后台服务已停止，点击右侧「启动」恢复" : "后台服务尚未安装";
+            LblHeroRssi.Text = "实时信号：-- dBm";
+            LblHeroZone.Text = "服务未运行";
+            SideRssiValue.Text = "-- dBm";
+            SideZoneText.Text = "服务未运行";
+            BarHeroRssi.Value = -100;
         }
 
-        // Update vault file summary
+        UpdateSignalBars(live?.SmoothedRssi ?? -127, watchSeen);
+
+        if (watchSeen != _lastTrayConnected)
+        {
+            _lastTrayConnected = watchSeen;
+            var oldIcon = _trayIcon.Icon;
+            _trayIcon.Icon = WatchKeyBackend.CreateWatchTrayIcon(watchSeen);
+            oldIcon?.Dispose();
+        }
+
+        // Security page status
         bool hasId = File.Exists(WatchKeyBackend.IdPubPath);
         bool hasVp = File.Exists(WatchKeyBackend.VaultPubPath);
         bool hasVault = File.Exists(WatchKeyBackend.VaultPath);
-        LblVaultFiles.Text =
-            $"身份公钥: {(hasId ? "已就绪" : "缺失")}   |   " +
-            $"手表 RSA-2048 公钥: {(hasVp ? "已验签" : "未拉取")}   |   " +
-            $"密码保险库 (vault.bin): {(hasVault ? "已封存" : "未封存")}";
+        LblSecVaultState.Text = $"身份公钥：{(hasId ? "已就绪" : "缺失")}  ·  手表 RSA 公钥：{(hasVp ? "已验签" : "未拉取")}  ·  密码保险库：{(hasVault ? "已封存" : "未封存")}";
     }
 
     private void RefreshLogs()
@@ -243,22 +261,23 @@ public partial class MainWindow : Window
         TxtLogs.ScrollToEnd();
     }
 
-    private void Nav_Checked(object sender, RoutedEventArgs e)
+    private void Nav_Click(object sender, RoutedEventArgs e)
     {
-        if (PageOverview == null) return;
-        PageOverview.Visibility = NavOverview.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        PageTuning.Visibility = NavTuning.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        PageVault.Visibility = NavVault.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        PageLogs.Visibility = NavLogs.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        if (NavLogs.IsChecked == true) RefreshLogs();
+        if (sender is not Wpf.Ui.Controls.Button btn) return;
+        string tag = btn.Tag?.ToString() ?? "Home";
+
+        NavHome.Appearance = tag == "Home" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavDistance.Appearance = tag == "Distance" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+        NavSecurity.Appearance = tag == "Security" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
+
+        PageHome.Visibility = tag == "Home" ? Visibility.Visible : Visibility.Collapsed;
+        PageDistance.Visibility = tag == "Distance" ? Visibility.Visible : Visibility.Collapsed;
+        PageSecurity.Visibility = tag == "Security" ? Visibility.Visible : Visibility.Collapsed;
+
+        if (tag == "Security") RefreshLogs();
     }
 
-    private void Slider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (!_loadingUi && ValNearRssi != null) UpdateSliderLabels();
-    }
-
-    private void SaveConfigAndRestartSilent(string okMsg)
+    private void SaveConfigAndRestartSilent(string title)
     {
         try
         {
@@ -269,130 +288,246 @@ public partial class MainWindow : Window
                 var (rc, output) = WatchKeyBackend.ControlService("restart");
                 Dispatcher.Invoke(() =>
                 {
-                    ShowToast(rc == 0 ? $"{okMsg}，后台服务已重启生效。" : $"{okMsg}（服务重启返回 {rc}：{output}）", rc != 0);
+                    if (rc == 0) Notify(title, "配置已保存，后台服务已平滑重启生效。");
+                    else Notify(title, $"配置已保存，但服务重启返回 {rc}：{output}", ControlAppearance.Danger);
                     RefreshLiveState();
                 });
             });
         }
         catch (Exception ex)
         {
-            ShowToast($"保存配置失败：{ex.Message}", true);
+            Notify("保存失败", ex.Message, ControlAppearance.Danger);
         }
     }
 
-    private void QuickToggle_Click(object sender, RoutedEventArgs e)
+    private void ImmediateToggle_Click(object sender, RoutedEventArgs e)
     {
         if (_loadingUi) return;
-        CollectUiToConfig();
-        SaveConfigAndRestartSilent("快捷开关已保存");
+        _cfg.AutoLock = TglAutoLock.IsChecked == true;
+        _cfg.AutoSubmit = TglAutoSubmit.IsChecked == true;
+        SaveConfigAndRestartSilent("已更新设置");
     }
 
-    private void ChkAutoStart_Click(object sender, RoutedEventArgs e)
+    private void HomePostLock_ValueChanged(object sender, RoutedEventArgs args)
+    {
+        if (_loadingUi || sender is not NumberBox nb || nb.Value == null) return;
+        _cfg.PostLockCooldownSec = (int)Math.Round(nb.Value.Value);
+        SaveConfigAndRestartSilent("冷却时间已更新");
+    }
+
+    private void TglAutoStart_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            WatchKeyBackend.SetAutoStart(ChkAutoStart.IsChecked == true);
-            ShowToast(ChkAutoStart.IsChecked == true ? "已开启开机托盘自启。" : "已关闭开机托盘自启。");
+            bool enable = TglAutoStart.IsChecked == true;
+            WatchKeyBackend.SetAutoStart(enable);
+            Notify("开机自启", enable ? "已开启开机托盘自启。" : "已关闭开机托盘自启。");
         }
         catch (Exception ex)
         {
-            ShowToast($"设置开机自启失败：{ex.Message}", true);
+            Notify("操作失败", ex.Message, ControlAppearance.Danger);
         }
     }
 
-    private void BtnSaveConfig_Click(object sender, RoutedEventArgs e)
+    private void Preset_Click(object sender, RoutedEventArgs e)
     {
-        CollectUiToConfig();
-        SaveConfigAndRestartSilent("参数配置已写入 config.ini");
-    }
+        if (sender is not Wpf.Ui.Controls.Button btn) return;
+        string mode = btn.Tag?.ToString() ?? "Balanced";
+        int near = -62, pre = -72, far = -80;
+        if (mode == "Tight") { near = -54; pre = -64; far = -72; }
+        else if (mode == "Relaxed") { near = -70; pre = -78; far = -86; }
 
-    private void BtnResetDefaults_Click(object sender, RoutedEventArgs e)
-    {
         _loadingUi = true;
-        var def = new WatchKeyConfig { WatchBtAddr = _cfg.WatchBtAddr };
-        SldNearRssi.Value = def.NearRssi;
-        SldPreRssi.Value = def.PreconnectRssi;
-        SldFarRssi.Value = def.FarRssi;
-        SldNearSamples.Value = def.NearSamples;
-        SldFarSamples.Value = def.FarSamples;
-        SldFarTimeout.Value = def.FarTimeoutSec;
-        SldLockGrace.Value = def.LockGraceSec;
-        SldPostLock.Value = def.PostLockCooldownSec;
-        SldRetryCooldown.Value = def.RetryCooldownSec;
-        SldGrantTtl.Value = def.GrantTtlSec;
-        SldMaxRtt.Value = def.MaxRttMs;
-        UpdateSliderLabels();
+        SldNear.Value = near; NumNear.Value = near;
+        SldPre.Value = pre; NumPre.Value = pre;
+        SldFar.Value = far; NumFar.Value = far;
+        UpdatePresetHighlight();
+        PendingBar.Visibility = Visibility.Collapsed;
         _loadingUi = false;
-        ShowToast("已恢复推荐默认值（点击「保存并重启服务」后生效）。");
+
+        CollectDistanceAndAdvancedToConfig();
+        SaveConfigAndRestartSilent($"已切换「{(mode == "Tight" ? "紧凑" : mode == "Relaxed" ? "宽松" : "平衡")}」预设");
     }
 
-    private async void BtnStartSvc_Click(object sender, RoutedEventArgs e) => await RunServiceActionAsync("start", "启动服务");
-    private async void BtnRestartSvc_Click(object sender, RoutedEventArgs e) => await RunServiceActionAsync("restart", "重启服务");
-    private async void BtnStopSvc_Click(object sender, RoutedEventArgs e) => await RunServiceActionAsync("stop", "停止服务");
-
-    private async Task RunServiceActionAsync(string action, string label)
+    private void BtnCalibNear_Click(object sender, RoutedEventArgs e)
     {
-        var (rc, outStr) = await Task.Run(() => WatchKeyBackend.ControlService(action));
-        ShowToast(rc == 0 ? $"{label}成功。" : $"{label}失败 ({rc})：{outStr}", rc != 0);
-        RefreshLiveState();
-    }
-
-    private async void BtnEnroll_Click(object sender, RoutedEventArgs e)
-    {
-        string addr = TxtBtAddr.Text.Trim();
-        TxtVaultOutput.Text = "正在通过经典蓝牙 RFCOMM 拉取并验签手表 RSA-2048 公钥...\n";
-        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"enroll --addr {addr}"));
-        TxtVaultOutput.Text += $"{stdout}\n{stderr}".Trim();
-        ShowToast(rc == 0 ? "手表保险库公钥拉取并验签成功！" : "拉取手表公钥失败，请确认手表在腕且已解锁。", rc != 0);
-        RefreshLiveState();
-    }
-
-    private async void BtnSealVault_Click(object sender, RoutedEventArgs e)
-    {
-        string user = TxtVaultUser.Text.Trim();
-        string pw = PwdVaultPassword.Password;
-        if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pw))
+        if (_lastLive == null || _lastLive.LastSeenAgeMs < 0 || _lastLive.LastSeenAgeMs > 15000 || _lastLive.SmoothedRssi <= -120)
         {
-            ShowToast("请输入本地用户名和 Windows 登录密码。", true);
+            Notify("无法校准", "当前未检测到手表广播，请靠近电脑后再试。", ControlAppearance.Danger);
             return;
         }
-        PwdVaultPassword.Clear();
-        TxtVaultOutput.Text = $"正在为用户 {user} 生成信封加密保险库...\n";
-        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"seal --username \"{user}\"", pw));
-        pw = string.Empty;
-        TxtVaultOutput.Text += $"{stdout}\n{stderr}".Trim();
-        ShowToast(rc == 0 ? "密码已安全封存到 C:\\ProgramData\\WatchKey\\vault.bin！" : "封存失败，请先拉取手表保险库公钥。", rc != 0);
+        int near = Math.Clamp(_lastLive.SmoothedRssi - 6, -85, -35);
+        int pre = Math.Clamp(near - 10, -90, -45);
+        _loadingUi = true;
+        SldNear.Value = near; NumNear.Value = near;
+        SldPre.Value = pre; NumPre.Value = pre;
+        UpdatePresetHighlight();
+        _loadingUi = false;
+        PendingBar.Visibility = Visibility.Visible;
+        Notify("已填入靠近校准值", $"靠近阈值设为 {near} dBm，点击底部「应用更改」生效。");
+    }
+
+    private void BtnCalibFar_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastLive == null || _lastLive.LastSeenAgeMs < 0 || _lastLive.LastSeenAgeMs > 15000 || _lastLive.SmoothedRssi <= -120)
+        {
+            Notify("无法校准", "当前未检测到手表广播。", ControlAppearance.Danger);
+            return;
+        }
+        int far = Math.Clamp(_lastLive.SmoothedRssi - 4, -98, -55);
+        _loadingUi = true;
+        SldFar.Value = far; NumFar.Value = far;
+        UpdatePresetHighlight();
+        _loadingUi = false;
+        PendingBar.Visibility = Visibility.Visible;
+        Notify("已填入远离校准值", $"远离阈值设为 {far} dBm，点击底部「应用更改」生效。");
+    }
+
+    private void DistanceSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loadingUi || NumNear == null || NumPre == null || NumFar == null) return;
+        _loadingUi = true;
+        int v = (int)Math.Round(e.NewValue);
+        if (sender == SldNear) NumNear.Value = v;
+        else if (sender == SldPre) NumPre.Value = v;
+        else if (sender == SldFar) NumFar.Value = v;
+        UpdatePresetHighlight();
+        _loadingUi = false;
+        PendingBar.Visibility = Visibility.Visible;
+    }
+
+    private void DistanceNumber_Changed(object sender, RoutedEventArgs args)
+    {
+        if (_loadingUi || sender is not NumberBox nb || nb.Value == null) return;
+        _loadingUi = true;
+        int v = (int)Math.Round(nb.Value.Value);
+        if (sender == NumNear) SldNear.Value = v;
+        else if (sender == NumPre) SldPre.Value = v;
+        else if (sender == NumFar) SldFar.Value = v;
+        UpdatePresetHighlight();
+        _loadingUi = false;
+        PendingBar.Visibility = Visibility.Visible;
+    }
+
+    private void AdvancedField_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (!_loadingUi) PendingBar.Visibility = Visibility.Visible;
+    }
+
+    private void AdvancedNum_Changed(object sender, RoutedEventArgs args)
+    {
+        if (!_loadingUi) PendingBar.Visibility = Visibility.Visible;
+    }
+
+    private void BtnDiscardPending_Click(object sender, RoutedEventArgs e) => LoadConfigToUi();
+
+    private void BtnApplyPending_Click(object sender, RoutedEventArgs e)
+    {
+        CollectDistanceAndAdvancedToConfig();
+        PendingBar.Visibility = Visibility.Collapsed;
+        SaveConfigAndRestartSilent("参数已应用");
+    }
+
+    private async void BtnRestartSvc_Click(object sender, RoutedEventArgs e)
+    {
+        var (rc, outStr) = await Task.Run(() => WatchKeyBackend.ControlService("restart"));
+        Notify(rc == 0 ? "重启成功" : "重启失败", rc == 0 ? "WatchKeyService 已重启。" : outStr, rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
+        RefreshLiveState();
+    }
+
+    private async void BtnToggleSvc_Click(object sender, RoutedEventArgs e)
+    {
+        var (_, status) = WatchKeyBackend.GetServiceState();
+        string action = status == "运行中" ? "stop" : "start";
+        var (rc, outStr) = await Task.Run(() => WatchKeyBackend.ControlService(action));
+        Notify(rc == 0 ? "操作成功" : "操作失败", rc == 0 ? $"服务已{(action == "stop" ? "停止" : "启动")}。" : outStr, rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
         RefreshLiveState();
     }
 
     private async void BtnUnwrapTest_Click(object sender, RoutedEventArgs e)
     {
-        string addr = TxtBtAddr.Text.Trim();
-        TxtVaultOutput.Text = "正在向手表发起 RFCOMM 解包测试...\n";
+        Notify("正在测试", "正在通过经典蓝牙 RFCOMM 请求手表解包...");
+        string addr = _cfg.WatchBtAddr;
         var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"unwrap-test --addr {addr}"));
-        TxtVaultOutput.Text += $"{stdout}\n{stderr}".Trim();
-        ShowToast(rc == 0 ? "真手表解包测试通过！" : "解包测试失败，请确认手表在腕/已解锁且已封存保险库。", rc != 0);
+        if (rc == 0) Notify("真手表解包通过", stdout);
+        else Notify("解包测试失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
     }
 
-    private void BtnRegCp_Click(object sender, RoutedEventArgs e)
+    private async void BtnEnroll_Click(object sender, RoutedEventArgs e)
+    {
+        Notify("正在拉取公钥", "请保持手表在腕并靠近电脑...");
+        string addr = _cfg.WatchBtAddr;
+        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"enroll --addr {addr}"));
+        if (rc == 0) Notify("手表公钥验签成功", stdout);
+        else Notify("拉取公钥失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
+        RefreshLiveState();
+    }
+
+    private async void BtnOpenSealDialog_Click(object sender, RoutedEventArgs e)
+    {
+        var userBox = new Wpf.Ui.Controls.TextBox { Text = Environment.UserName, Margin = new Thickness(0, 4, 0, 12) };
+        var pwdBox = new Wpf.Ui.Controls.PasswordBox { Margin = new Thickness(0, 4, 0, 6) };
+        var panel = new StackPanel { Width = 340 };
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "本地 Windows 用户名", FontSize = 12, Opacity = 0.7 });
+        panel.Children.Add(userBox);
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "Windows 登录密码（仅内存加密封存，不落盘）", FontSize = 12, Opacity = 0.7 });
+        panel.Children.Add(pwdBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = "更新密码保险库",
+            Content = panel,
+            PrimaryButtonText = "加密封存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        };
+
+        var res = await _dialogService.ShowAsync(dialog, CancellationToken.None);
+        if (res != ContentDialogResult.Primary) return;
+
+        string user = userBox.Text.Trim();
+        string pw = pwdBox.Password;
+        pwdBox.Password = string.Empty;
+
+        if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pw))
+        {
+            Notify("输入不完整", "用户名和密码均不能为空。", ControlAppearance.Danger);
+            return;
+        }
+
+        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"seal --username \"{user}\"", pw));
+        pw = string.Empty;
+        if (rc == 0) Notify("封存成功", $"已为 {user} 更新密码保险库。");
+        else Notify("封存失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
+        RefreshLiveState();
+    }
+
+    private void TglCpReg_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            WatchKeyBackend.RegisterCredentialProvider();
-            ShowToast("已注册 WatchKeyCredentialProvider.dll。");
-            RefreshLiveState();
+            bool enable = TglCpReg.IsChecked == true;
+            if (enable) WatchKeyBackend.RegisterCredentialProvider();
+            else WatchKeyBackend.UnregisterCredentialProvider();
+            Notify("锁屏组件", enable ? "已注册 WatchKeyCredentialProvider.dll。" : "已卸载锁屏组件注册表项（不影响系统自带 PIN/密码）。");
         }
         catch (Exception ex)
         {
-            ShowToast($"注册失败：{ex.Message}", true);
+            Notify("操作失败", ex.Message, ControlAppearance.Danger);
+            TglCpReg.IsChecked = WatchKeyBackend.IsCredentialProviderRegistered();
         }
     }
 
-    private void BtnUnregCp_Click(object sender, RoutedEventArgs e)
+    private void CmbTheme_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        WatchKeyBackend.UnregisterCredentialProvider();
-        ShowToast("已卸载 WatchKey Credential Provider 注册表项（不影响系统自带登录方式）。");
-        RefreshLiveState();
+        if (CmbTheme == null || !IsLoaded) return;
+        var theme = CmbTheme.SelectedIndex switch
+        {
+            1 => ApplicationTheme.Dark,
+            2 => WatchKeyBackend.IsSystemDarkTheme() ? ApplicationTheme.Dark : ApplicationTheme.Light,
+            _ => ApplicationTheme.Light
+        };
+        ApplicationThemeManager.Apply(theme, WindowBackdropType.Mica, true);
     }
 
     private void BtnOpenDataDir_Click(object sender, RoutedEventArgs e)

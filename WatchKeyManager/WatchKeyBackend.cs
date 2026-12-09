@@ -328,26 +328,66 @@ public static class WatchKeyBackend
         return (p.ExitCode, stdout.Trim(), stderr.Trim());
     }
 
+    public static bool IsSystemTaskbarLight()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            if (key?.GetValue("SystemUsesLightTheme") is int v)
+            {
+                return v == 1;
+            }
+        }
+        catch { }
+        return true;
+    }
+
     public static Icon CreateWatchTrayIcon(bool connected)
     {
-        using var bmp = new Bitmap(32, 32);
+        bool lightTaskbar = IsSystemTaskbarLight();
+        var strokeColor = lightTaskbar
+            ? (connected ? Color.FromArgb(255, 24, 24, 28) : Color.FromArgb(165, 24, 24, 28))
+            : (connected ? Color.FromArgb(255, 248, 250, 252) : Color.FromArgb(165, 248, 250, 252));
+
+        using var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.Clear(Color.Transparent);
 
-            var accent = connected ? Color.FromArgb(76, 194, 255) : Color.FromArgb(148, 163, 184);
-            using var strapBrush = new SolidBrush(Color.FromArgb(220, 230, 240));
-            using var bodyBrush = new SolidBrush(Color.FromArgb(30, 41, 59));
-            using var ringPen = new Pen(accent, 2.5f);
-            using var handPen = new Pen(accent, 2.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            using var pen = new Pen(strokeColor, 1.9f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+                LineJoin = LineJoin.Round
+            };
+            using var thinPen = new Pen(strokeColor, 1.6f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round
+            };
 
-            g.FillRectangle(strapBrush, 11, 2, 10, 6);
-            g.FillRectangle(strapBrush, 11, 24, 10, 6);
-            g.FillEllipse(bodyBrush, 6, 6, 20, 20);
-            g.DrawEllipse(ringPen, 6, 6, 20, 20);
-            g.DrawLine(handPen, 16, 16, 16, 11);
-            g.DrawLine(handPen, 16, 16, 20, 16);
+            // Simplified single-line watch based on WatchKey icon:
+            // Top & bottom strap lines
+            g.DrawLine(pen, 13, 3, 19, 3);
+            g.DrawLine(pen, 12.5f, 3.5f, 12.5f, 8);
+            g.DrawLine(pen, 19.5f, 3.5f, 19.5f, 8);
+
+            g.DrawLine(pen, 13, 29, 19, 29);
+            g.DrawLine(pen, 12.5f, 24, 12.5f, 28.5f);
+            g.DrawLine(pen, 19.5f, 24, 19.5f, 28.5f);
+
+            // Round watch bezel
+            g.DrawEllipse(pen, 8.5f, 8.5f, 15, 15);
+
+            // Minimal unlocked padlock outline in center
+            g.DrawArc(thinPen, 14, 12.2f, 4, 3.8f, 180, 160);
+            g.DrawRectangle(thinPen, 13.2f, 15.5f, 5.6f, 4.2f);
+
+            // Left & right single wireless signal arcs
+            g.DrawArc(thinPen, 2.5f, 9.5f, 12, 13, 145, 70);
+            g.DrawArc(thinPen, 17.5f, 9.5f, 12, 13, -35, 70);
         }
         IntPtr hIcon = bmp.GetHicon();
         return Icon.FromHandle(hIcon);
