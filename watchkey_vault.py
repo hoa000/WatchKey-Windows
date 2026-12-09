@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
+import threading
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -23,6 +25,8 @@ from watchkey_bridge import (
 
 PROJECT_DIR = Path(__file__).resolve().parent
 VAULT_PUBKEY_FILE = PROJECT_DIR / "watchkey_vault_pubkey.der"
+RFCOMM_PROBE_EXE = PROJECT_DIR / "Experiments" / "RfcommProbe" / "RfcommProbe.exe"
+DEFAULT_WATCH_BT_ADDR = "04:24:05:2A:E6:AC"
 
 VAULT_PUBKEY_SIGN_DOMAIN = b"WatchKey vault pubkey v1\x00"
 VAULT_UNWRAP_SIGN_DOMAIN = b"WatchKey vault unwrap v1\x00"
@@ -93,17 +97,200 @@ def _default_vault_path() -> Path:
     return d / "vault.bin"
 
 
-def enroll_vault_pubkey(max_rtt_ms: int = 2000) -> Path:
+def _request_vault_over_rfcomm(
+    op: int,
+    payload: bytes,
+    max_rtt_ms: int | None = None,
+    bt_addr: str = DEFAULT_WATCH_BT_ADDR,
+) -> tuple[bytes, int | None]:
+    if not RFCOMM_PROBE_EXE.is_file():
+        raise FileNotFoundError(f"未找到 RFCOMM 客户端：{RFCOMM_PROBE_EXE}")
+
+    b64 = base64.b64encode(payload).decode("ascii")
+    proc = subprocess.run(
+        [
+            str(RFCOMM_PROBE_EXE),
+            "--addr",
+            bt_addr,
+            "--raw-op",
+            str(op),
+            "--payload-b64",
+            b64,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    err = proc.stderr.decode("utf-8", errors="replace").strip()
+    if out:
+        try:
+            obj = json.loads(out.splitlines()[-1])
+        except json.JSONDecodeError:
+            obj = None
+    else:
+        obj = None
+
+    if obj is None:
+        raise RuntimeError(f"RFCOMM 通信失败 (rc={proc.returncode}): {err or out}")
+
+    if not obj.get("ok"):
+        status = obj.get("status")
+        if status == 1:
+            raise RuntimeError("手表在腕/锁屏门禁或用户确认拒绝了本次解包")
+        raise RuntimeError(f"手表 RFCOMM 返回错误状态：{status}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"RFCOMM 通信失败 (rc={proc.returncode}): {err or out}")
+
+    rtt_ms = int(obj.get("rtt_ms", -1))
+    if max_rtt_ms is not None and max_rtt_ms > 0 and rtt_ms > max_rtt_ms:
+        raise RuntimeError(f"RFCOMM RTT 超限：{rtt_ms} ms > {max_rtt_ms} ms")
+
+    return base64.b64decode(obj["data_b64"]), rtt_ms
+
+
+class RfcommDaemonClient:
+    """常驻 RfcommProbe --daemon 客户端：消除进程冷启动与 SDP 重复查询，支持预建连。"""
+
+    def __init__(self, bt_addr: str = DEFAULT_WATCH_BT_ADDR) -> None:
+        self.bt_addr = bt_addr
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def _ensure_started_locked(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        if not RFCOMM_PROBE_EXE.is_file():
+            raise FileNotFoundError(f"未找到 RFCOMM 客户端：{RFCOMM_PROBE_EXE}")
+        proc = subprocess.Popen(
+            [str(RFCOMM_PROBE_EXE), "--addr", self.bt_addr, "--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline().strip()
+        if not ready_line:
+            err = proc.stderr.read().strip() if proc.stderr else ""
+            raise RuntimeError(f"RFCOMM 守护进程启动失败：{err}")
+        self._proc = proc
+        return proc
+
+    def start(self) -> None:
+        with self._lock:
+            self._ensure_started_locked()
+
+    def _send_cmd_locked(self, line: str) -> dict:
+        proc = self._ensure_started_locked()
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            resp_line = proc.stdout.readline().strip()
+        except Exception:
+            self._kill_locked()
+            proc = self._ensure_started_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            resp_line = proc.stdout.readline().strip()
+        if not resp_line:
+            self._kill_locked()
+            raise RuntimeError("RFCOMM 守护进程意外退出")
+        return json.loads(resp_line)
+
+    def preconnect(self) -> dict:
+        with self._lock:
+            return self._send_cmd_locked("PRECONNECT")
+
+    def close_preconnected(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._send_cmd_locked("CLOSE")
+                except Exception:
+                    pass
+
+    def exchange(
+        self,
+        op: int,
+        payload: bytes,
+        max_rtt_ms: int | None = None,
+    ) -> tuple[bytes, int | None]:
+        b64 = base64.b64encode(payload).decode("ascii")
+        with self._lock:
+            obj = self._send_cmd_locked(f"EXCHANGE {op} {b64}")
+
+        if not obj.get("ok"):
+            status = obj.get("status")
+            if status == 1:
+                raise RuntimeError("手表在腕/锁屏门禁或用户确认拒绝了本次解包")
+            err = obj.get("error") or f"status={status}"
+            raise RuntimeError(f"手表 RFCOMM 返回错误：{err}")
+
+        rtt_ms = int(obj.get("rtt_ms", -1))
+        if max_rtt_ms is not None and max_rtt_ms > 0 and rtt_ms > max_rtt_ms:
+            raise RuntimeError(f"RFCOMM RTT 超限：{rtt_ms} ms > {max_rtt_ms} ms")
+
+        return base64.b64decode(obj["data_b64"]), rtt_ms
+
+    def _kill_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    assert self._proc.stdin is not None
+                    self._proc.stdin.write("QUIT\n")
+                    self._proc.stdin.flush()
+                    self._proc.wait(timeout=2)
+                except Exception:
+                    self._kill_locked()
+            self._proc = None
+
+
+def _exchange_vault(
+    op: int,
+    payload: bytes,
+    max_rtt_ms: int | None = None,
+    transport: str = "rfcomm",
+    rfcomm_client: RfcommDaemonClient | None = None,
+) -> tuple[bytes, int | None]:
+    if transport == "rfcomm":
+        if rfcomm_client is not None:
+            return rfcomm_client.exchange(op, payload, max_rtt_ms=max_rtt_ms)
+        return _request_vault_over_rfcomm(op, payload, max_rtt_ms=max_rtt_ms)
+    return request_vault_exchange(
+        bytes([op]) + payload,
+        max_rtt_ms=max_rtt_ms if (max_rtt_ms and max_rtt_ms > 0) else None,
+    )
+
+
+def enroll_vault_pubkey(max_rtt_ms: int = 2000, transport: str = "rfcomm") -> Path:
     registered_key, identity_pub = load_registered_public_key()
     fp = calculate_fingerprint(registered_key)
     nonce = secrets.token_bytes(16)
-    req = b"\x02" + nonce
 
     print(f"已加载身份公钥指纹：{fp}")
-    print("正在通过反向 BLE 通道向手表请求已签名的保险库公钥（watchkey_vault_wrap_v1）……")
-    resp, rtt_ms = request_vault_exchange(
-        req,
+    print(f"正在通过 {transport.upper()} 通道向手表请求已签名的保险库公钥（watchkey_vault_wrap_v1）……")
+    resp, rtt_ms = _exchange_vault(
+        0x02,
+        nonce,
         max_rtt_ms=max_rtt_ms if max_rtt_ms > 0 else None,
+        transport=transport,
     )
 
     if len(resp) < 5 or resp[0] != 0x02:
@@ -182,6 +369,8 @@ def seal_secret(secret_bytes: bytes, vault_path: Path) -> None:
 def unwrap_secret_with_watch(
     vault_path: Path,
     max_rtt_ms: int = 1200,
+    transport: str = "rfcomm",
+    rfcomm_client: RfcommDaemonClient | None = None,
 ) -> tuple[bytearray, int | None]:
     registered_key, identity_pub = load_registered_public_key()
     fp = calculate_fingerprint(registered_key)
@@ -203,11 +392,14 @@ def unwrap_secret_with_watch(
         format=serialization.PublicFormat.UncompressedPoint,
     )
     nonce = secrets.token_bytes(16)
-    req = b"\x01" + nonce + pc_eph_pub + wrapped_dek
+    payload = nonce + pc_eph_pub + wrapped_dek
 
-    resp, rtt_ms = request_vault_exchange(
-        req,
+    resp, rtt_ms = _exchange_vault(
+        0x01,
+        payload,
         max_rtt_ms=max_rtt_ms if max_rtt_ms > 0 else None,
+        transport=transport,
+        rfcomm_client=rfcomm_client,
     )
 
     # [ver(1B)=0x01][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig]

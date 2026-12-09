@@ -1,8 +1,11 @@
 import argparse
 import asyncio
+import csv
 import getpass
+import io
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -13,6 +16,7 @@ from pathlib import Path
 from bleak import BleakScanner
 
 from watchkey_vault import (
+    RfcommDaemonClient,
     _wipe_bytearray,
     seal_secret,
     unwrap_secret_with_watch,
@@ -48,25 +52,31 @@ def cmd_seal_vm_cred(args) -> int:
     return 0
 
 
-def cmd_unlock_vm(args) -> int:
+def cmd_unlock_vm(args, rfcomm_client: RfcommDaemonClient | None = None) -> int:
+    t0 = time.perf_counter()
     print("============================================================")
     print(" WatchKey 阶段 4 全链路联调：真实手表解包 DEK -> Win11 VM 自动解锁")
     print("============================================================")
     print(f"保险库路径   : {args.vault}")
     print(f"目标隔离 VM  : {args.vm_ssh_user}@{args.vm_host}")
     print(f"RTT 上限     : {args.max_rtt_ms} ms（0 表示不限）")
-    print("\n[1/3] 正在通过反向 BLE 通道请求手表解包 DEK（若手表开启了确认弹窗，请在手表上点 ✓）……")
+    print("\n[1/3] 正在通过 RFCOMM 通道请求手表解包 DEK（若手表开启了确认弹窗，请在手表上点 ✓）……")
 
     plaintext, rtt_ms = unwrap_secret_with_watch(
         args.vault,
         max_rtt_ms=args.max_rtt_ms,
+        rfcomm_client=rfcomm_client,
     )
 
     try:
         cred = json.loads(bytes(plaintext).decode("utf-8"))
         target_user = cred["username"]
         target_pass = cred["password"]
-        print(f"[2/3] 手表在腕/验签/解包 DEK 成功！目标 VM 账户='{target_user}'，纯 GATT RTT={rtt_ms} ms")
+        t_unwrap_ms = int((time.perf_counter() - t0) * 1000)
+        print(
+            f"[2/3] 手表在腕/验签/解包 DEK 成功！目标 VM 账户='{target_user}'，"
+            f"纯 RFCOMM RTT={rtt_ms} ms（步骤1总耗时={t_unwrap_ms} ms）"
+        )
         print("[3/3] 正在通过加密 SSH 通道向 win11hao WatchKeyMockAuth 发放 30 秒一次性自动解锁授权……")
 
         ssh_cmd = [
@@ -100,13 +110,15 @@ def cmd_unlock_vm(args) -> int:
                 print(f"[错误] VM 授权失败：{err_text}", file=sys.stderr)
             return proc.returncode
 
-        print("\n[完成] 一次性自动解锁授权已送达 win11hao！请观察 VM 锁屏界面自动解锁回桌面。")
+        t_total_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"\n[完成] 一次性自动解锁授权已送达 win11hao（总耗时={t_total_ms} ms）！请观察 VM 锁屏界面自动解锁回桌面。")
         return 0
     finally:
         _wipe_bytearray(plaintext)
 
 
 def _is_vm_locked(args) -> bool:
+    """只检查 Active Console 会话是否存在 LogonUI.exe，避免误判后台已断开用户的残留 LogonUI。"""
     ssh_cmd = [
         "ssh",
         "-i",
@@ -118,7 +130,7 @@ def _is_vm_locked(args) -> bool:
         "-o",
         "ConnectTimeout=5",
         f"{args.vm_ssh_user}@{args.vm_host}",
-        'tasklist /FI "IMAGENAME eq LogonUI.exe" /NH',
+        'qwinsta console & tasklist /FI "IMAGENAME eq LogonUI.exe" /FO CSV /NH',
     ]
     try:
         proc = subprocess.run(
@@ -128,7 +140,30 @@ def _is_vm_locked(args) -> bool:
             timeout=8,
         )
         out = proc.stdout.decode("utf-8", errors="replace")
-        return "LogonUI.exe" in out
+        console_session_id = None
+        for line in out.splitlines():
+            low = line.lower()
+            if "console" in low and not line.strip().startswith('"'):
+                # 例如: " console   oha   2   活动" 或 " console   1   已连接"
+                for tok in line.split():
+                    if re.fullmatch(r"\d+", tok):
+                        console_session_id = tok
+                        break
+                if console_session_id is not None:
+                    break
+
+        if console_session_id is None:
+            return False
+
+        for line in out.splitlines():
+            s = line.strip()
+            if not s.startswith('"'):
+                continue
+            for row in csv.reader(io.StringIO(s)):
+                if len(row) >= 4 and row[0].lower() == "logonui.exe":
+                    if row[3].strip() == console_session_id:
+                        return True
+        return False
     except Exception:
         return False
 
@@ -177,17 +212,17 @@ async def _run_watch_daemon(args) -> int:
     print("按 Ctrl+C 停止。\n")
 
     rssi_window = deque(maxlen=5)
-    state = "FAR"
     near_count = 0
     far_count = 0
+    started_at = time.monotonic()
     last_seen = 0.0
     last_raw = None
     smoothed = None
-    last_unlock_at = 0.0
+    next_unlock_try_at = 0.0
+    next_lock_check_at = 0.0
     last_print_at = 0.0
-    armed = True  # FAR -> NEAR 触发一次后置为 False，需离开进入 FAR 后重新武装
-    has_been_near = False
     lock_pending_until = None
+    last_zone = "INIT"  # NEAR / MID / FAR
 
     def on_detect(_device, adv):
         nonlocal last_seen, last_raw, smoothed, near_count, far_count
@@ -209,76 +244,118 @@ async def _run_watch_daemon(args) -> int:
                 near_count = 0
                 far_count = 0
 
+    rfcomm_client = RfcommDaemonClient()
+    if not args.dry_run:
+        try:
+            await asyncio.to_thread(rfcomm_client.start)
+            print("已启动常驻 RFCOMM 客户端（免冷启动 + 靠近预建连）。\n")
+        except Exception as exc:
+            print(f"[警告] 常驻 RFCOMM 客户端启动失败，将回退单次模式：{exc}\n")
+            rfcomm_client = None
+
+    preconnect_task: asyncio.Task | None = None
     scanner = BleakScanner(detection_callback=on_detect)
     await scanner.start()
     try:
         while True:
             now = time.monotonic()
-            if last_seen == 0.0 or (now - last_seen) > args.far_timeout:
-                if state != "FAR":
-                    state = "FAR"
-                    armed = True
-                    near_count = 0
-                    if has_been_near and not args.disable_auto_lock:
-                        lock_pending_until = now + args.lock_grace
-                    print(f"[{time.strftime('%H:%M:%S')}] 状态变化 -> FAR（广播超时，已重新武装等待下次靠近）")
-            elif smoothed is not None:
-                if state != "FAR" and far_count >= 5:
-                    state = "FAR"
-                    armed = True
-                    near_count = 0
-                    if has_been_near and not args.disable_auto_lock:
-                        lock_pending_until = now + args.lock_grace
-                    print(f"[{time.strftime('%H:%M:%S')}] 状态变化 -> FAR（RSSI={smoothed} dBm，已重新武装）")
-                elif state == "FAR" and near_count >= args.near_samples:
-                    state = "NEAR"
-                    has_been_near = True
-                    lock_pending_until = None
-                    print(f"[{time.strftime('%H:%M:%S')}] 状态变化 -> NEAR（RSSI={smoothed} dBm）")
+            signal_timed_out = (
+                (last_seen == 0.0 and (now - started_at) > args.far_timeout)
+                or (last_seen > 0.0 and (now - last_seen) > args.far_timeout)
+            )
+            is_weak = signal_timed_out or (smoothed is not None and far_count >= 5)
+            is_strong = (not signal_timed_out) and (smoothed is not None) and (near_count >= args.near_samples)
 
-            if lock_pending_until is not None and now >= lock_pending_until:
+            if is_strong:
+                zone = "NEAR"
+            elif is_weak:
+                zone = "FAR"
+            else:
+                zone = "MID"
+
+            if zone != last_zone:
+                print(f"[{time.strftime('%H:%M:%S')}] 信号区间变化：{last_zone} -> {zone}（median={smoothed} dBm）")
+                last_zone = zone
+
+            # 只要信号不再过弱，立刻取消待执行的自动锁屏
+            if not is_weak and lock_pending_until is not None:
                 lock_pending_until = None
-                if args.dry_run:
-                    print(f"[{time.strftime('%H:%M:%S')}] [DRY-RUN] 满足离开自动锁屏 VM 条件")
-                else:
-                    print(f"[{time.strftime('%H:%M:%S')}] 离开宽限已到，正在自动锁定 win11hao…")
-                    ok = await asyncio.to_thread(_lock_vm_session, args)
-                    print(f"[{time.strftime('%H:%M:%S')}] win11hao 自动锁屏结果：{'已锁屏' if ok else '未找到活动会话或锁屏失败'}")
+                print(f"[{time.strftime('%H:%M:%S')}] 信号恢复（median={smoothed} dBm），已取消待执行的自动锁屏")
+
+            # 靠近趋势预建连：出现第 1 个近距样本时提前在后台建好 RFCOMM 通道
+            if (
+                rfcomm_client is not None
+                and not args.dry_run
+                and not signal_timed_out
+                and near_count >= 1
+                and now >= next_unlock_try_at
+                and (preconnect_task is None or preconnect_task.done())
+            ):
+                preconnect_task = asyncio.create_task(asyncio.to_thread(rfcomm_client.preconnect))
 
             if now - last_print_at >= 1.0:
                 last_print_at = now
                 age = f"{now - last_seen:.1f}s" if last_seen > 0 else "never"
                 print(
-                    f"[{time.strftime('%H:%M:%S')}] state={state:<4} armed={str(armed):<5} "
+                    f"[{time.strftime('%H:%M:%S')}] zone={zone:<4} "
                     f"raw={last_raw} dBm  median={smoothed} dBm  last_seen={age}"
                 )
 
-            if state == "NEAR" and armed and (now - last_unlock_at) >= args.cooldown:
-                armed = False
-                last_unlock_at = now
+            # 规则 1：信号过弱 -> 若电脑当前已解锁，则宽限后锁屏；若已锁屏则不操作
+            if is_weak and not args.disable_auto_lock:
+                if lock_pending_until is None and now >= next_lock_check_at:
+                    if args.dry_run:
+                        lock_pending_until = now + args.lock_grace
+                        print(f"[{time.strftime('%H:%M:%S')}] [DRY-RUN] 信号过弱，{args.lock_grace}s 后将触发自动锁屏")
+                    else:
+                        vm_locked = await asyncio.to_thread(_is_vm_locked, args)
+                        if not vm_locked:
+                            lock_pending_until = now + args.lock_grace
+                            print(f"[{time.strftime('%H:%M:%S')}] 电脑当前已解锁且信号过弱，{args.lock_grace}s 后自动锁屏…")
+                        else:
+                            next_lock_check_at = now + 5.0
+                elif lock_pending_until is not None and now >= lock_pending_until:
+                    lock_pending_until = None
+                    if args.dry_run:
+                        next_lock_check_at = now + 5.0
+                        print(f"[{time.strftime('%H:%M:%S')}] [DRY-RUN] 宽限已到，执行自动锁屏")
+                    else:
+                        vm_locked = await asyncio.to_thread(_is_vm_locked, args)
+                        if not vm_locked:
+                            print(f"[{time.strftime('%H:%M:%S')}] 宽限已到，正在自动锁定 win11hao…")
+                            ok = await asyncio.to_thread(_lock_vm_session, args)
+                            print(f"[{time.strftime('%H:%M:%S')}] win11hao 自动锁屏结果：{'已锁屏' if ok else '未找到活动会话或锁屏失败'}")
+                        next_lock_check_at = time.monotonic() + 5.0
+
+            # 规则 2：信号强 -> 若电脑当前已锁屏，则解锁；若已解锁则不操作
+            elif is_strong and now >= next_unlock_try_at:
                 if args.dry_run:
-                    print(f"[{time.strftime('%H:%M:%S')}] [DRY-RUN] 满足靠近解锁条件（未实际解锁）")
+                    next_unlock_try_at = now + args.cooldown
+                    print(f"[{time.strftime('%H:%M:%S')}] [DRY-RUN] 信号强，满足解锁条件（未实际解锁）")
                 else:
                     vm_locked = await asyncio.to_thread(_is_vm_locked, args)
                     if not vm_locked:
-                        print(f"[{time.strftime('%H:%M:%S')}] win11hao 当前未锁屏，跳过解锁请求（不打扰手表）")
-                        continue
-                    print(f"[{time.strftime('%H:%M:%S')}] 检测到 win11hao 已锁屏，触发手表解包 DEK -> 自动解锁（暂止 PC 扫描）…")
-                    await scanner.stop()
-                    try:
-                        rc = await asyncio.to_thread(cmd_unlock_vm, args)
-                        if rc != 0:
-                            armed = True
-                            print(f"[{time.strftime('%H:%M:%S')}] 本轮解锁未完成（rc={rc}），冷却 {args.cooldown}s 后若仍在近距将自动重试")
-                    except Exception as exc:
-                        armed = True
-                        print(f"[{time.strftime('%H:%M:%S')}] 本轮解锁异常：{exc}（冷却 {args.cooldown}s 后若仍在近距将自动重试）")
-                    finally:
-                        await scanner.start()
+                        next_unlock_try_at = time.monotonic() + 5.0
+                        if rfcomm_client is not None:
+                            await asyncio.to_thread(rfcomm_client.close_preconnected)
+                    else:
+                        print(f"[{time.strftime('%H:%M:%S')}] 检测到 win11hao 已锁屏且信号强，正在通过 RFCOMM 极速解包 DEK -> 自动解锁…")
+                        try:
+                            rc = await asyncio.to_thread(cmd_unlock_vm, args, rfcomm_client)
+                            if rc != 0:
+                                next_unlock_try_at = time.monotonic() + args.retry_cooldown
+                                print(f"[{time.strftime('%H:%M:%S')}] 本轮解锁未完成（rc={rc}），{args.retry_cooldown}s 后若仍在近距将自动重试")
+                            else:
+                                next_unlock_try_at = time.monotonic() + args.cooldown
+                        except Exception as exc:
+                            next_unlock_try_at = time.monotonic() + args.retry_cooldown
+                            print(f"[{time.strftime('%H:%M:%S')}] 本轮解锁异常：{exc}（{args.retry_cooldown}s 后若仍在近距将自动重试）")
 
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
     finally:
         await scanner.stop()
+        if rfcomm_client is not None:
+            rfcomm_client.close()
     return 0
 
 
@@ -321,7 +398,8 @@ def main() -> int:
     p_daemon.add_argument("--far-rssi", type=int, default=-75, help="判定离开重新武装阈值（dBm），默认 -75")
     p_daemon.add_argument("--near-samples", type=int, default=2, help="连续近距样本数，默认 2")
     p_daemon.add_argument("--far-timeout", type=float, default=12.0, help="广播消失判定离开秒数，默认 12")
-    p_daemon.add_argument("--cooldown", type=float, default=20.0, help="两次解锁尝试最小间隔秒数，默认 20")
+    p_daemon.add_argument("--cooldown", type=float, default=20.0, help="解锁成功后的冷却秒数，默认 20")
+    p_daemon.add_argument("--retry-cooldown", type=float, default=3.0, help="解锁失败/离腕门禁拒绝后的快速重试间隔秒数，默认 3")
     p_daemon.add_argument("--lock-grace", type=float, default=5.0, help="进入 FAR 后自动锁定 VM 的宽限秒数，默认 5")
     p_daemon.add_argument("--disable-auto-lock", action="store_true", help="禁用离开自动锁定 VM")
     p_daemon.add_argument("--max-rtt-ms", type=int, default=15000)
