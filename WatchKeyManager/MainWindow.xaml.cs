@@ -16,7 +16,7 @@ public partial class MainWindow : Window
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly Forms.ToolStripMenuItem _trayAutoLockItem;
     private WatchKeyConfig _cfg = new();
-    private bool _loadingUi;
+    private bool _loadingUi = true;
     private bool _reallyExit;
 
     public MainWindow(bool startMinimized)
@@ -131,6 +131,7 @@ public partial class MainWindow : Window
 
     private void UpdateSliderLabels()
     {
+        if (ValMaxRtt == null || SldMaxRtt == null || LblThresholdSummary == null) return;
         ValNearRssi.Text = $"{(int)SldNearRssi.Value} dBm";
         ValPreRssi.Text = $"{(int)SldPreRssi.Value} dBm";
         ValFarRssi.Text = $"{(int)SldFarRssi.Value} dBm";
