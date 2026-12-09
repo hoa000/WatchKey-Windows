@@ -46,20 +46,24 @@
 
 ---
 
-## 三、阶段 5 计划（宿主机生产化落地，暂缓推进）
+## 三、阶段 5（宿主机原生 C++ 一体化服务落地）
 
-1. **后端全面重构为原生 C++ 单机一体化服务（替代 Python + `RfcommProbe.exe` + SSH）**：
-   - 将现有 `WatchKeyMockAuthService.cpp` 升级为完整的 **C++（C++/WinRT + Win32/BCrypt）Session 0 `LocalSystem` 正式服务**，彻底告别 Python 运行时、子进程桥接、SSH 与 `WatchKeyGrantTool.exe`；
-   - **原生集成能力**：
-     - BLE 测距：C++/WinRT `BluetoothLEAdvertisementWatcher`；
-     - 按需解包：Win32 Winsock `AF_BTH` / WinRT 经典蓝牙 RFCOMM（支持靠近趋势预建连）；
-     - 锁屏感知：通过 `SERVICE_CONTROL_SESSIONCHANGE` 原生订阅 `WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK` 事件（零轮询、零耗时）；
-     - 密码学与内存安全：Windows CNG (`BCrypt`) 完成 ECDSA 验签 + ECDH/HKDF/AES-256-GCM 解包，明文凭据全程驻留受控缓冲区并在提交给 Credential Provider 后立即 `SecureZeroMemory` 物理清零；
-     - 资源占用目标：单进程常驻内存 **~5–10 MB**，零外部运行环境依赖。
-2. **Session 0 权限与 DPAPI 作用域验证**：
-   - 在隔离 VM 实测 Session 0 `LocalSystem` 下 WinRT BLE 扫描与经典蓝牙 RFCOMM 权限行为；
-   - 将保险库外层 DPAPI 改为 `SYSTEM` / `LOCAL_MACHINE` 作用域（或独立服务封存工具），确保锁屏无用户登录态时可正常读取。
-3. **账户类型兼容与宿主机安全兜底**：
-   - 核对宿主机登录方式（本地账户密码 vs 微软账号密码；注意 Windows Hello PIN 不走密码凭据，且始终保留系统自带 PIN/指纹/密码 Provider 作为恢复入口）；
-   - 在隔离 Win11 VM 完整回归冷启动首次登录、睡眠/休眠唤醒、修改密码、卸载清理；
-   - 宿主机部署前创建 **系统还原点** 并确认独立恢复管理员账户与一键卸载脚本。
+### 已完成并真机/VM 验收
+1. **Session 0 `LocalSystem` 蓝牙与权限探针（宿主机真手表实测全通）**：
+   - [WatchKeySession0BtProbe.cpp](file:///D:/pycharm/WatchKey-Windows/Experiments/Session0BtProbe/WatchKeySession0BtProbe.cpp) 在宿主机 Session 0 `NT AUTHORITY\SYSTEM` 下实测通过：
+     - `DPAPI CRYPTPROTECT_LOCAL_MACHINE` 加解密闭环通过；
+     - C++/WinRT `BluetoothLEAdvertisementWatcher` 5 秒捕获手表广播 10 次（RSSI `-35 ~ -37 dBm`）；
+     - Win32 Winsock `AF_BTH` RFCOMM 直连通过（建连 `282 ms`，RTT `121 ms`）；
+     - C++/WinRT RFCOMM 直连通过（建连 `117 ms`，RTT `65 ms`）。
+2. **原生 C++ 单机一体化服务与 CNG 保险库套件（`NativeService/`，零 Python / 零 .NET / 零 OpenSSL / 零 MSIX）**：
+   - 全部二进制以 `/W4 /WX /std:c++20 /guard:cf` 零警告编译（[Build-Native.ps1](file:///D:/pycharm/WatchKey-Windows/NativeService/Build-Native.ps1)）；
+   - **纯 Windows CNG 密码学**（[WatchKeyCrypto.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyCrypto.h)、[WatchKeyVaultOps.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyVaultOps.h)）：实现 `RSA-2048 OAEP(SHA-256, MGF1-SHA1)`、`ECDSA P-256`、`ECDH P-256`、`HKDF-SHA256`、`AES-256-GCM` 与 `DPAPI LOCAL_MACHINE`，与手表 Android 11 Keystore 逐字节对齐；
+   - **保险库管理工具**（[WatchKeyVaultCli.cpp](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyVaultCli.cpp)）：宿主机真手表实测 `enroll`（RTT `316 ms`）→ `seal` → `unwrap-test`（`matched=true`，RTT `527 ms`）一次全通；
+   - **Session 0 `LocalSystem` 正式服务**（[WatchKeyService.cpp](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyService.cpp)）：集成 BLE 测距平滑、靠近趋势异步 RFCOMM 预建连、`SERVICE_CONTROL_SESSIONCHANGE` 零轮询锁屏感知、`post_lock_cooldown_sec`（默认 5 秒防刚 `Win+L` 误解）、`WTSQueryUserToken` 跨会话自动锁屏开关、以及 `SYSTEM`-only `\\.\pipe\WatchKeyCpAuth` 管道；
+   - **宿主机 `LocalSystem` 实测**：私有内存仅 **`3.23 MB`**（WorkingSet `16.34 MB`），`Win + L` 触发 `WTS_SESSION_LOCK` → 预建连复用 `pre=1`（`connect=0ms`）→ 真手表解包纯 RTT **`498 ms`** → `GRANT ISSUED`，解锁瞬间 `SecureZeroMemory` 清零。
+3. **正式版 Credential Provider 与隔离 VM (`win11hao`) 端到端回归**：
+   - [WatchKeyCredentialProvider.cpp](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyCredentialProvider.cpp) + [Install-WatchKeySuite.ps1](file:///D:/pycharm/WatchKey-Windows/NativeService/Install-WatchKeySuite.ps1) + [Uninstall-WatchKeySuite.ps1](file:///D:/pycharm/WatchKey-Windows/NativeService/Uninstall-WatchKeySuite.ps1)；
+   - 在 `win11hao` 完整验收锁屏/解锁、冷启动首次登录、`SYSTEM`-only 管道隔离、`LogonUI.exe` 零崩溃（Application Event Log 零 Error）以及一键卸载清理。
+
+### 待完成（宿主机最终上线）
+- 宿主机创建系统还原点并核对本地恢复账户 → 部署最新套件并注册 `WatchKeyCredentialProvider.dll` → 无回显封存宿主机本地账户真实密码 → 实测宿主机真手表免手自动解锁。
