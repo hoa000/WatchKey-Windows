@@ -65,5 +65,7 @@
    - [WatchKeyCredentialProvider.cpp](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyCredentialProvider.cpp) + [Install-WatchKeySuite.ps1](file:///D:/pycharm/WatchKey-Windows/NativeService/Install-WatchKeySuite.ps1) + [Uninstall-WatchKeySuite.ps1](file:///D:/pycharm/WatchKey-Windows/NativeService/Uninstall-WatchKeySuite.ps1)；
    - 在 `win11hao` 完整验收锁屏/解锁、冷启动首次登录、`SYSTEM`-only 管道隔离、`LogonUI.exe` 零崩溃（Application Event Log 零 Error）以及一键卸载清理。
 
-### 待完成（宿主机最终上线）
-- 宿主机创建系统还原点并核对本地恢复账户 → 部署最新套件并注册 `WatchKeyCredentialProvider.dll` → 无回显封存宿主机本地账户真实密码 → 实测宿主机真手表免手自动解锁。
+### 宿主机正式上线验收（2026-12-09）
+- 已在宿主机（`DESKTOP-I2MTS6J`）创建专属系统还原点、核对本地管理员账户并停用旧版 Python 计划任务；
+- 已部署正式版 `WatchKeyService.exe` + `WatchKeyVaultCli.exe` + `WatchKeyCredentialProvider.dll`，无回显封存本机凭据到 `C:\ProgramData\WatchKey\vault.bin`（`SYSTEM + Administrators` ACL 加固），真手表解包自检通过（`rtt_ms=414`）；
+- **宿主机 `Win + L` 实机真手表免手自动解锁一次性验收通过**，阶段 5 圆满收官！
