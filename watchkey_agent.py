@@ -14,10 +14,11 @@ from pathlib import Path
 
 from bleak import BleakScanner
 
-from watchkey_bridge import (
+from watchkey_vault import (
+    RfcommDaemonClient,
     calculate_fingerprint,
     load_registered_public_key,
-    request_signature_with_rtt,
+    request_auth_signature_rfcomm,
     verify_signature,
 )
 
@@ -92,6 +93,7 @@ class WatchKeyAgent:
         self.auth_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
         self.agent_running = False
+        self.rfcomm_client: RfcommDaemonClient | None = None
 
     def detection_callback(self, device, advertisement):
         service_uuids = {
@@ -237,9 +239,10 @@ class WatchKeyAgent:
 
             try:
                 signature, gatt_rtt_ms = await asyncio.to_thread(
-                    request_signature_with_rtt,
+                    request_auth_signature_rfcomm,
                     nonce,
-                    self.max_rtt_ms if self.max_rtt_ms > 0 else None
+                    self.max_rtt_ms if self.max_rtt_ms > 0 else None,
+                    self.rfcomm_client
                 )
             except Exception as error:
                 self.last_error = (
@@ -278,7 +281,7 @@ class WatchKeyAgent:
                 datetime.now().astimezone().isoformat()
             )
             logging.info(
-                "认证成功，签名长度=%d，纯 GATT RTT=%s ms",
+                "认证成功，签名长度=%d，纯 RFCOMM RTT=%s ms",
                 len(signature),
                 gatt_rtt_ms
             )
@@ -389,9 +392,16 @@ class WatchKeyAgent:
         self.write_status()
 
         logging.info(
-            "Agent 启动，状态文件：%s",
+            "Agent 启动（RFCOMM 模式），状态文件：%s",
             self.status_file
         )
+
+        self.rfcomm_client = RfcommDaemonClient()
+        try:
+            await asyncio.to_thread(self.rfcomm_client.start)
+        except Exception as error:
+            logging.warning("常驻 RFCOMM 客户端启动失败，将回退单次模式：%s", error)
+            self.rfcomm_client = None
 
         scanner = BleakScanner(
             detection_callback=self.detection_callback
@@ -411,6 +421,9 @@ class WatchKeyAgent:
                 await asyncio.sleep(0.5)
         finally:
             await scanner.stop()
+            if self.rfcomm_client is not None:
+                self.rfcomm_client.close()
+                self.rfcomm_client = None
             self.agent_running = False
             self.transition(
                 STATE_FAR,

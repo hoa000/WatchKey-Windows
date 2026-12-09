@@ -11,19 +11,14 @@ import subprocess
 import threading
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from watchkey_bridge import (
-    calculate_fingerprint,
-    load_registered_public_key,
-    request_vault_exchange,
-    verify_signature,
-)
-
 PROJECT_DIR = Path(__file__).resolve().parent
+REGISTERED_KEY_FILE = PROJECT_DIR / "watchkey_public_key.der"
 VAULT_PUBKEY_FILE = PROJECT_DIR / "watchkey_vault_pubkey.der"
 RFCOMM_PROBE_EXE = PROJECT_DIR / "Experiments" / "RfcommProbe" / "RfcommProbe.exe"
 DEFAULT_WATCH_BT_ADDR = "04:24:05:2A:E6:AC"
@@ -32,6 +27,40 @@ VAULT_PUBKEY_SIGN_DOMAIN = b"WatchKey vault pubkey v1\x00"
 VAULT_UNWRAP_SIGN_DOMAIN = b"WatchKey vault unwrap v1\x00"
 REWRAP_INFO = b"WatchKey vault rewrap v1"
 CREDENTIAL_AAD_PREFIX = b"WatchKey vault secret v1\x00"
+
+
+def calculate_fingerprint(public_key: bytes) -> str:
+    digest = hashlib.sha256(
+        b"WatchKey enrollment fingerprint v1\x00" + public_key
+    ).digest()[:16]
+    return "-".join(
+        digest.hex().upper()[index : index + 4]
+        for index in range(0, 32, 4)
+    )
+
+
+def load_registered_public_key():
+    if not REGISTERED_KEY_FILE.is_file():
+        raise FileNotFoundError(f"未找到注册公钥：{REGISTERED_KEY_FILE}")
+    registered_key = REGISTERED_KEY_FILE.read_bytes()
+    public_key = serialization.load_der_public_key(registered_key)
+    if not isinstance(public_key, ec.EllipticCurvePublicKey):
+        raise ValueError("注册公钥不是 EC 公钥")
+    if not isinstance(public_key.curve, ec.SECP256R1):
+        raise ValueError("注册公钥不是 NIST P-256 / secp256r1")
+    return registered_key, public_key
+
+
+def verify_signature(public_key, signature: bytes, signing_data: bytes) -> bool:
+    try:
+        public_key.verify(
+            signature,
+            signing_data,
+            ec.ECDSA(hashes.SHA256()),
+        )
+        return True
+    except InvalidSignature:
+        return False
 
 
 class DATA_BLOB(ctypes.Structure):
@@ -269,13 +298,24 @@ def _exchange_vault(
     transport: str = "rfcomm",
     rfcomm_client: RfcommDaemonClient | None = None,
 ) -> tuple[bytes, int | None]:
-    if transport == "rfcomm":
-        if rfcomm_client is not None:
-            return rfcomm_client.exchange(op, payload, max_rtt_ms=max_rtt_ms)
-        return _request_vault_over_rfcomm(op, payload, max_rtt_ms=max_rtt_ms)
-    return request_vault_exchange(
-        bytes([op]) + payload,
-        max_rtt_ms=max_rtt_ms if (max_rtt_ms and max_rtt_ms > 0) else None,
+    if rfcomm_client is not None:
+        return rfcomm_client.exchange(op, payload, max_rtt_ms=max_rtt_ms)
+    return _request_vault_over_rfcomm(op, payload, max_rtt_ms=max_rtt_ms)
+
+
+def request_auth_signature_rfcomm(
+    nonce: bytes,
+    max_rtt_ms: int | None = None,
+    rfcomm_client: RfcommDaemonClient | None = None,
+) -> tuple[bytes, int | None]:
+    """通过经典蓝牙 RFCOMM (op=0x00) 请求手表对 16 字节 nonce 进行 ECDSA 签名。"""
+    if len(nonce) != 16:
+        raise ValueError("nonce 必须为 16 字节")
+    return _exchange_vault(
+        0x00,
+        nonce,
+        max_rtt_ms=max_rtt_ms,
+        rfcomm_client=rfcomm_client,
     )
 
 

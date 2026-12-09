@@ -13,7 +13,4 @@ __pycache__/
 *.token
 watchkey_public_key.der
 watchkey_vault_pubkey.der
-BleBridge/.build/
-BleBridge/Assets/
-BleBridge/WatchKey.BleBridge.exe
 CredentialProvider/*/build-x64/
