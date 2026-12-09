@@ -1,0 +1,70 @@
+<Window x:Class="WatchKeyInstaller.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WatchKey for Windows 安装程序"
+        Width="560" Height="500" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Background="#18181D" Foreground="#F3F4F6"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI">
+    <Grid Margin="26,24,26,22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,18">
+            <Border Width="44" Height="44" CornerRadius="11" Background="#1D3244" BorderBrush="#4CC2FF" BorderThickness="1.3">
+                <TextBlock Text="⌚" FontSize="22" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#4CC2FF"/>
+            </Border>
+            <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
+                <TextBlock x:Name="LblTitle" Text="WatchKey for Windows" FontSize="20" FontWeight="SemiBold"/>
+                <TextBlock x:Name="LblSub" Text="版本 1.0.0 · 原生 C++ 蓝牙手表无感解锁套件" FontSize="12.5" Foreground="#9CA3AF"/>
+            </StackPanel>
+        </StackPanel>
+
+        <!-- Install Panel -->
+        <Border x:Name="PanelInstall" Grid.Row="1" Background="#25252E" BorderBrush="#353543" BorderThickness="1" CornerRadius="10" Padding="18">
+            <StackPanel>
+                <TextBlock Text="安装位置" FontSize="12.5" Foreground="#9CA3AF" Margin="0,0,0,4"/>
+                <TextBox x:Name="TxtInstallDir" Text="C:\Program Files\WatchKey" IsReadOnly="True"
+                         Background="#1B1B22" Foreground="#E5E7EB" BorderBrush="#424252" Padding="10,6" Margin="0,0,0,14"/>
+
+                <TextBlock Text="安装选项" FontSize="12.5" Foreground="#9CA3AF" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkInstallService" Content="安装并启动后台服务 (WatchKeyService · Session 0)" IsChecked="True" Foreground="#F3F4F6" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkInstallCp" Content="注册 Windows 锁屏解锁组件 (WatchKeyCredentialProvider.dll)" IsChecked="True" Foreground="#F3F4F6" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkStartMenu" Content="创建开始菜单快捷方式" IsChecked="True" Foreground="#F3F4F6" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkDesktop" Content="创建桌面快捷方式" IsChecked="True" Foreground="#F3F4F6" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkAutoStart" Content="开机自动启动托盘控制面板" IsChecked="True" Foreground="#F3F4F6" Margin="0,0,0,12"/>
+
+                <TextBlock Text="安全提示：安装程序不会隐藏或修改任何系统自带 PIN/密码登录方式，支持随时在 Windows「设置 → 已安装的应用」中一键卸载。"
+                           FontSize="11.5" Foreground="#9CA3AF" TextWrapping="Wrap"/>
+
+                <ProgressBar x:Name="PrgInstall" Height="8" Margin="0,14,0,6" Minimum="0" Maximum="100" Value="0" Background="#18181D" Foreground="#4CC2FF" BorderThickness="0"/>
+                <TextBlock x:Name="LblInstallLog" Text="准备就绪，点击「立即安装」开始。" FontSize="12" Foreground="#A7F3D0" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Uninstall Panel -->
+        <Border x:Name="PanelUninstall" Grid.Row="1" Visibility="Collapsed" Background="#25252E" BorderBrush="#353543" BorderThickness="1" CornerRadius="10" Padding="18">
+            <StackPanel>
+                <TextBlock Text="即将卸载 WatchKey for Windows" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                <TextBlock Text="此操作将移除 WatchKey 锁屏解锁组件注册表项、停止并删除 WatchKeyService 后台服务、清理快捷方式与程序文件，绝不影响任何系统自带登录方式。"
+                           FontSize="12.5" Foreground="#D1D5DB" TextWrapping="Wrap" Margin="0,0,0,16"/>
+                <CheckBox x:Name="ChkPurgeData" Content="同时删除 C:\ProgramData\WatchKey 下的配置文件、日志与加密保险库" IsChecked="False" Foreground="#FCA5A5" Margin="0,0,0,18"/>
+                <ProgressBar x:Name="PrgUninstall" Height="8" Margin="0,0,0,8" Minimum="0" Maximum="100" Value="0" Background="#18181D" Foreground="#F87171" BorderThickness="0"/>
+                <TextBlock x:Name="LblUninstallLog" Text="点击「确认卸载」开始清理。" FontSize="12" Foreground="#FCA5A5" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Footer Buttons -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <CheckBox x:Name="ChkLaunchAfter" Content="安装后立即打开控制面板" IsChecked="True" Foreground="#D1D5DB" VerticalAlignment="Center" Margin="0,0,16,0"/>
+            <Button x:Name="BtnClose" Content="取消" Width="88" Height="34" Margin="0,0,10,0"
+                    Background="#32323E" Foreground="#F3F4F6" BorderBrush="#464656" Click="BtnClose_Click"/>
+            <Button x:Name="BtnAction" Content="立即安装" Width="116" Height="34" FontWeight="SemiBold"
+                    Background="#4CC2FF" Foreground="#0B1220" BorderThickness="0" Click="BtnAction_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>

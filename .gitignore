@@ -16,3 +16,12 @@ watchkey_vault_pubkey.der
 CredentialProvider/*/build-x64/
 NativeService/build-x64/
 Experiments/Session0BtProbe/build-x64/
+WatchKeyManager/bin/
+WatchKeyManager/obj/
+WatchKeyManager/publish/
+WatchKeyInstaller/bin/
+WatchKeyInstaller/obj/
+WatchKeyInstaller/publish/
+WatchKeyInstaller/payload-stage/
+WatchKeyInstaller/payload.zip
+dist/

@@ -92,6 +92,12 @@ uint64_t g_lockedSinceTickMs = 0;
 uint64_t g_farPendingSinceTickMs = 0;
 uint64_t g_lastAutoLockTickMs = 0;
 bool g_hasEverSeenWatch = false;
+int g_lastRawRssi = -127;
+int g_lastSmoothedRssi = -127;
+int g_bleWatcherStatus = -1;
+int64_t g_lastUnwrapRttMs = -1;
+std::string g_lastEventText = "service_started";
+uint64_t g_lastStatusWriteTickMs = 0;
 
 std::vector<uint8_t> g_identityPubDer;
 std::unique_ptr<watchkey::rfcomm::RfcommClient> g_rfcommClient;
@@ -146,6 +152,82 @@ void ClearActiveGrant(const wchar_t* reason) {
     LeaveCriticalSection(&g_grantLock);
     if (had) {
         LogMsg(L"Active grant cleared (%ls)", reason);
+    }
+}
+
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+    return out;
+}
+
+void WriteStatusJson(bool force = false) {
+    uint64_t now = GetTickCount64();
+    if (!force && (now - g_lastStatusWriteTickMs) < 500) {
+        return;
+    }
+    g_lastStatusWriteTickMs = now;
+
+    int rawRssi = -127;
+    int smoothedRssi = -127;
+    int64_t seenAgeMs = -1;
+    int bleStatus = -1;
+    int64_t lastRtt = -1;
+    std::string lastEv;
+    {
+        std::lock_guard<std::mutex> lock(g_bleMutex);
+        rawRssi = g_lastRawRssi;
+        smoothedRssi = g_lastSmoothedRssi;
+        if (g_hasEverSeenWatch && g_lastSeenTickMs > 0 && now >= g_lastSeenTickMs) {
+            seenAgeMs = static_cast<int64_t>(now - g_lastSeenTickMs);
+        }
+        bleStatus = g_bleWatcherStatus;
+        lastRtt = g_lastUnwrapRttMs;
+        lastEv = g_lastEventText;
+    }
+
+    bool hasGrant = HasActiveValidGrant();
+    bool locked = g_sessionLocked.load();
+    uint32_t sid = g_activeSessionId.load();
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[64];
+    std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    char json[1024];
+    std::snprintf(
+        json, sizeof(json),
+        "{\"updated_at\":\"%s\",\"pid\":%lu,\"session_id\":%u,\"session_locked\":%s,"
+        "\"ble_status\":%d,\"raw_rssi\":%d,\"smoothed_rssi\":%d,\"last_seen_age_ms\":%lld,"
+        "\"has_active_grant\":%s,\"last_unwrap_rtt_ms\":%lld,\"last_event\":\"%s\"}\n",
+        ts,
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        sid,
+        locked ? "true" : "false",
+        bleStatus,
+        rawRssi,
+        smoothedRssi,
+        static_cast<long long>(seenAgeMs),
+        hasGrant ? "true" : "false",
+        static_cast<long long>(lastRtt),
+        EscapeJsonString(lastEv).c_str()
+    );
+
+    CreateDirectoryW(WATCHKEY_DATA_DIR, nullptr);
+    std::wstring tmpPath = std::wstring(WATCHKEY_STATUS_PATH) + L".tmp";
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, tmpPath.c_str(), L"wb") == 0 && fp != nullptr) {
+        std::fwrite(json, 1, std::strlen(json), fp);
+        fclose(fp);
+        MoveFileExW(tmpPath.c_str(), WATCHKEY_STATUS_PATH, MOVEFILE_REPLACE_EXISTING);
     }
 }
 
@@ -500,10 +582,21 @@ void TriggerUnwrapAsync(int triggerRssi) {
                        res.rttMs,
                        res.reusedPreconnect ? 1 : 0,
                        g_cfg.grantTtlSec);
+                {
+                    std::lock_guard<std::mutex> lk(g_bleMutex);
+                    g_lastUnwrapRttMs = res.rttMs;
+                    g_lastEventText = "grant_issued";
+                }
+                WriteStatusJson(true);
             }
             uninit_apartment();
         } catch (std::exception const& ex) {
             std::string msg = ex.what();
+            {
+                std::lock_guard<std::mutex> lk(g_bleMutex);
+                g_lastEventText = "unwrap_failed: " + msg;
+            }
+            WriteStatusJson(true);
             std::wstring wmsg(msg.begin(), msg.end());
             LogMsg(L"UNWRAP failed: %ls (retry cooldown %ds)", wmsg.c_str(), g_cfg.retryCooldownSec);
         } catch (...) {
@@ -524,12 +617,14 @@ void HandleBleRssiSample(int rssi) {
         std::lock_guard<std::mutex> lock(g_bleMutex);
         g_hasEverSeenWatch = true;
         g_lastSeenTickMs = now;
+        g_lastRawRssi = rssi;
         g_rssiWindow.push_back(rssi);
         if (g_rssiWindow.size() > 5) g_rssiWindow.pop_front();
 
         std::vector<int> sorted(g_rssiWindow.begin(), g_rssiWindow.end());
         std::sort(sorted.begin(), sorted.end());
         smoothed = sorted[sorted.size() / 2];
+        g_lastSmoothedRssi = smoothed;
 
         bool locked = g_sessionLocked.load() || g_dryRunUnwrap;
         if (locked) {
@@ -643,14 +738,20 @@ void RunServiceCore() {
 
     try {
         watcher.Start();
+        {
+            std::lock_guard<std::mutex> lk(g_bleMutex);
+            g_bleWatcherStatus = static_cast<int>(watcher.Status());
+        }
         LogMsg(L"BLE watcher started (status=%d)", static_cast<int>(watcher.Status()));
+        WriteStatusJson(true);
     } catch (hresult_error const& ex) {
         LogMsg(L"BLE watcher Start() failed hr=0x%08X", static_cast<uint32_t>(ex.code()));
     }
 
     while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
-        // Expire stale grant
+        // Expire stale grant & update status.json
         HasActiveValidGrant();
+        WriteStatusJson(false);
 
         // Console mode session lock polling fallback
         if (g_consoleMode) {

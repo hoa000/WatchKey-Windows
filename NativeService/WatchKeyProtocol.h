@@ -28,6 +28,7 @@ static const GUID CLSID_WatchKeyZeroProvider =
 #define WATCHKEY_ID_PUB_PATH     L"C:\\ProgramData\\WatchKey\\watchkey_public_key.der"
 #define WATCHKEY_VAULT_PUB_PATH  L"C:\\ProgramData\\WatchKey\\watchkey_vault_pubkey.der"
 #define WATCHKEY_SERVICE_LOG     L"C:\\ProgramData\\WatchKey\\watchkey-service.log"
+#define WATCHKEY_STATUS_PATH     L"C:\\ProgramData\\WatchKey\\status.json"
 
 // Restrict ProgramData\WatchKey to SYSTEM + Administrators only
 #define WATCHKEY_DIR_SDDL        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
