@@ -33,7 +33,7 @@
                 <Image Source="pack://application:,,,/Assets/watchkey-flat.png" Width="48" Height="48"/>
                 <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
                     <TextBlock x:Name="LblTitle" Text="WatchKey for Windows" FontSize="20" FontWeight="SemiBold"/>
-                    <TextBlock x:Name="LblSub" Text="版本 1.0.0 · 原生蓝牙手表无感解锁套件" FontSize="12.5" Opacity="0.65"/>
+                    <TextBlock x:Name="LblSub" Text="版本 1.0.0 · 用手表无感解锁你的电脑" FontSize="12.5" Opacity="0.65"/>
                 </StackPanel>
             </StackPanel>
 
@@ -44,13 +44,13 @@
                     <ui:TextBox x:Name="TxtInstallDir" Text="C:\Program Files\WatchKey" IsReadOnly="True" Margin="0,0,0,12"/>
 
                     <TextBlock Text="安装选项" FontSize="12" Opacity="0.65" Margin="0,0,0,6"/>
-                    <CheckBox x:Name="ChkInstallService" Content="安装并启动后台服务 (WatchKeyService · Session 0)" IsChecked="True" Margin="0,0,0,6"/>
-                    <CheckBox x:Name="ChkInstallCp" Content="注册 Windows 锁屏解锁组件 (WatchKeyCredentialProvider.dll)" IsChecked="True" Margin="0,0,0,6"/>
+                    <CheckBox x:Name="ChkInstallService" Content="安装手表解锁后台服务" IsChecked="True" Margin="0,0,0,6"/>
+                    <CheckBox x:Name="ChkInstallCp" Content="开启锁屏界面手表解锁支持" IsChecked="True" Margin="0,0,0,6"/>
                     <CheckBox x:Name="ChkStartMenu" Content="创建开始菜单快捷方式" IsChecked="True" Margin="0,0,0,6"/>
                     <CheckBox x:Name="ChkDesktop" Content="创建桌面快捷方式" IsChecked="True" Margin="0,0,0,6"/>
-                    <CheckBox x:Name="ChkAutoStart" Content="开机自动启动托盘控制面板" IsChecked="True" Margin="0,0,0,10"/>
+                    <CheckBox x:Name="ChkAutoStart" Content="开机自动显示托盘图标" IsChecked="True" Margin="0,0,0,10"/>
 
-                    <TextBlock Text="不会隐藏或修改系统自带 PIN/密码登录方式，支持随时在 Windows「设置 → 已安装的应用」中一键卸载。"
+                    <TextBlock Text="不会影响电脑原有的密码或 PIN 登录方式，随时可在 Windows「设置 → 应用」中一键卸载。"
                                FontSize="11.5" Opacity="0.65" TextWrapping="Wrap"/>
 
                     <ProgressBar x:Name="PrgInstall" Height="6" Margin="0,12,0,6" Minimum="0" Maximum="100" Value="0"/>

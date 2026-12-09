@@ -346,8 +346,8 @@ public static class WatchKeyBackend
     {
         bool lightTaskbar = IsSystemTaskbarLight();
         var strokeColor = lightTaskbar
-            ? (connected ? Color.FromArgb(255, 24, 24, 28) : Color.FromArgb(165, 24, 24, 28))
-            : (connected ? Color.FromArgb(255, 248, 250, 252) : Color.FromArgb(165, 248, 250, 252));
+            ? (connected ? Color.FromArgb(255, 20, 20, 24) : Color.FromArgb(150, 20, 20, 24))
+            : (connected ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(155, 255, 255, 255));
 
         using var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
@@ -356,38 +356,39 @@ public static class WatchKeyBackend
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.Clear(Color.Transparent);
 
-            using var pen = new Pen(strokeColor, 1.9f)
+            using var pen = new Pen(strokeColor, 2.6f)
             {
                 StartCap = LineCap.Round,
                 EndCap = LineCap.Round,
                 LineJoin = LineJoin.Round
             };
-            using var thinPen = new Pen(strokeColor, 1.6f)
+            using var thinPen = new Pen(strokeColor, 2.2f)
             {
                 StartCap = LineCap.Round,
-                EndCap = LineCap.Round
+                EndCap = LineCap.Round,
+                LineJoin = LineJoin.Round
             };
 
-            // Simplified single-line watch based on WatchKey icon:
-            // Top & bottom strap lines
-            g.DrawLine(pen, 13, 3, 19, 3);
-            g.DrawLine(pen, 12.5f, 3.5f, 12.5f, 8);
-            g.DrawLine(pen, 19.5f, 3.5f, 19.5f, 8);
+            // Full-bleed bold single-line watch icon (crisp at 16x16 / 20x20 taskbar)
+            // Top & bottom strap caps
+            g.DrawLine(pen, 11.5f, 2.0f, 20.5f, 2.0f);
+            g.DrawLine(pen, 11.5f, 2.5f, 11.5f, 6.2f);
+            g.DrawLine(pen, 20.5f, 2.5f, 20.5f, 6.2f);
 
-            g.DrawLine(pen, 13, 29, 19, 29);
-            g.DrawLine(pen, 12.5f, 24, 12.5f, 28.5f);
-            g.DrawLine(pen, 19.5f, 24, 19.5f, 28.5f);
+            g.DrawLine(pen, 11.5f, 30.0f, 20.5f, 30.0f);
+            g.DrawLine(pen, 11.5f, 25.8f, 11.5f, 29.5f);
+            g.DrawLine(pen, 20.5f, 25.8f, 20.5f, 29.5f);
 
-            // Round watch bezel
-            g.DrawEllipse(pen, 8.5f, 8.5f, 15, 15);
+            // Large round watch dial (20x20 centered)
+            g.DrawEllipse(pen, 6.0f, 6.0f, 20.0f, 20.0f);
 
-            // Minimal unlocked padlock outline in center
-            g.DrawArc(thinPen, 14, 12.2f, 4, 3.8f, 180, 160);
-            g.DrawRectangle(thinPen, 13.2f, 15.5f, 5.6f, 4.2f);
+            // Clean unlocked padlock silhouette in center
+            g.DrawArc(thinPen, 13.0f, 10.6f, 6.0f, 5.2f, 180, 155);
+            g.DrawRectangle(thinPen, 12.0f, 15.5f, 8.0f, 5.8f);
 
-            // Left & right single wireless signal arcs
-            g.DrawArc(thinPen, 2.5f, 9.5f, 12, 13, 145, 70);
-            g.DrawArc(thinPen, 17.5f, 9.5f, 12, 13, -35, 70);
+            // Bold left & right wireless arcs near edges
+            g.DrawArc(thinPen, 1.2f, 7.5f, 12.0f, 17.0f, 142, 76);
+            g.DrawArc(thinPen, 18.8f, 7.5f, 12.0f, 17.0f, -38, 76);
         }
         IntPtr hIcon = bmp.GetHicon();
         return Icon.FromHandle(hIcon);

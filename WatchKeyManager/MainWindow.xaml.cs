@@ -40,15 +40,14 @@ public partial class MainWindow : FluentWindow
         TglAutoStart.IsChecked = WatchKeyBackend.IsAutoStartEnabled();
         TglCpReg.IsChecked = WatchKeyBackend.IsCredentialProviderRegistered();
 
-        // System Tray (monochrome transparent single-line icon)
         _trayIcon = new Forms.NotifyIcon
         {
-            Text = "WatchKey for Windows",
+            Text = "WatchKey",
             Icon = WatchKeyBackend.CreateWatchTrayIcon(false),
             Visible = true
         };
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 WatchKey 设置", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("打开 WatchKey", null, (_, _) => ShowMainWindow());
         menu.Items.Add(new Forms.ToolStripSeparator());
         _trayAutoLockItem = new Forms.ToolStripMenuItem("离开自动锁屏") { CheckOnClick = true, Checked = _cfg.AutoLock };
         _trayAutoLockItem.Click += (_, _) =>
@@ -57,12 +56,12 @@ public partial class MainWindow : FluentWindow
             _loadingUi = true;
             TglAutoLock.IsChecked = _cfg.AutoLock;
             _loadingUi = false;
-            SaveConfigAndRestartSilent("已切换离开自动锁屏");
+            SaveConfigAndRestartSilent("已更新设置");
         };
         menu.Items.Add(_trayAutoLockItem);
-        menu.Items.Add("重启后台服务", null, (_, _) => Task.Run(() => WatchKeyBackend.ControlService("restart")));
+        menu.Items.Add("重启服务", null, (_, _) => Task.Run(() => WatchKeyBackend.ControlService("restart")));
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("退出控制面板", null, (_, _) =>
+        menu.Items.Add("退出", null, (_, _) =>
         {
             _reallyExit = true;
             _trayIcon.Visible = false;
@@ -182,16 +181,23 @@ public partial class MainWindow : FluentWindow
         SigBar4.Background = level >= 4 ? onBrush : offBrush;
     }
 
+    private string DescribeDistance(int rssi)
+    {
+        if (rssi >= _cfg.NearRssi) return "很近（满足解锁条件）";
+        if (rssi <= _cfg.FarRssi) return "较远";
+        return "适中";
+    }
+
     private void RefreshLiveState()
     {
         var (exists, status) = WatchKeyBackend.GetServiceState();
         bool running = status == "运行中";
 
-        LblSvcBadge.Text = running ? "服务运行中" : status;
+        LblSvcBadge.Text = running ? "运行正常" : (exists ? "已暂停" : "未安装");
         BadgeSvc.Background = new SolidColorBrush(running ? Color.FromRgb(230, 244, 234) : Color.FromRgb(253, 236, 234));
         LblSvcBadge.Foreground = new SolidColorBrush(running ? Color.FromRgb(19, 115, 51) : Color.FromRgb(197, 34, 31));
-        SideStatusLine.Text = running ? "Session 0 服务运行中" : $"服务：{status}";
-        BtnToggleSvc.Content = running ? "停止" : "启动";
+        SideStatusLine.Text = running ? "运行正常" : "已暂停";
+        BtnToggleSvc.Content = running ? "暂停服务" : "启动服务";
 
         var live = WatchKeyBackend.ReadLiveStatus();
         _lastLive = live;
@@ -199,41 +205,26 @@ public partial class MainWindow : FluentWindow
         bool watchSeen = false;
         if (live != null && running)
         {
-            LblHeroSub.Text = $"PID {live.Pid} · 会话 {live.SessionId} · 阈值 {_cfg.NearRssi} / {_cfg.FarRssi} dBm";
             if (live.LastSeenAgeMs >= 0 && live.LastSeenAgeMs < 15000 && live.SmoothedRssi > -120)
             {
                 watchSeen = true;
-                LblHeroRssi.Text = $"实时信号：{live.SmoothedRssi} dBm（原始 {live.RawRssi} dBm）";
-                SideRssiValue.Text = $"{live.SmoothedRssi} dBm";
-                BarHeroRssi.Value = Math.Clamp(live.SmoothedRssi, -100, -30);
-
-                string zone = live.SmoothedRssi >= _cfg.NearRssi
-                    ? "近距区 · 可触发解锁"
-                    : live.SmoothedRssi <= _cfg.FarRssi ? "远离区" : "过渡区";
-                LblHeroZone.Text = zone;
-                SideZoneText.Text = zone;
-                LblCalibLive.Text = $"当前平滑信号：{live.SmoothedRssi} dBm（原始 {live.RawRssi} dBm）— 位于理想位置后点击右侧校准";
-                _trayIcon.Text = $"WatchKey · 运行中 ({live.SmoothedRssi} dBm)";
+                string desc = DescribeDistance(live.SmoothedRssi);
+                LblHeroSub.Text = $"已检测到手表 · 当前距离：{desc}";
+                LblCalibLive.Text = $"当前手表距离：{desc} — 位于理想位置后点击右侧按钮";
+                _trayIcon.Text = $"WatchKey · 手表{desc}";
             }
             else
             {
-                LblHeroRssi.Text = "实时信号：-- dBm";
-                LblHeroZone.Text = live.BleStatus == 4 ? "蓝牙适配器不可用" : "未检测到手表广播";
-                SideRssiValue.Text = "-- dBm";
-                SideZoneText.Text = "手表未在附近";
-                BarHeroRssi.Value = -100;
-                LblCalibLive.Text = "当前未检测到手表广播，请保持手表开启广播并靠近电脑";
+                LblHeroSub.Text = live.BleStatus == 4 ? "电脑蓝牙未开启" : "未检测到手表，请佩戴手表并靠近电脑";
+                LblCalibLive.Text = "未检测到手表，请佩戴手表并靠近电脑后再校准";
+                _trayIcon.Text = "WatchKey · 未检测到手表";
             }
-            LblHeroRtt.Text = live.LastUnwrapRttMs > 0 ? $"最近解包：{live.LastUnwrapRttMs} ms" : "最近解包：--";
         }
         else
         {
-            LblHeroSub.Text = exists ? "后台服务已停止，点击右侧「启动」恢复" : "后台服务尚未安装";
-            LblHeroRssi.Text = "实时信号：-- dBm";
-            LblHeroZone.Text = "服务未运行";
-            SideRssiValue.Text = "-- dBm";
-            SideZoneText.Text = "服务未运行";
-            BarHeroRssi.Value = -100;
+            LblHeroSub.Text = "后台解锁服务已暂停，可在「账户与系统 → 故障排查」中启动";
+            LblCalibLive.Text = "后台服务未运行";
+            _trayIcon.Text = "WatchKey · 已暂停";
         }
 
         UpdateSignalBars(live?.SmoothedRssi ?? -127, watchSeen);
@@ -246,11 +237,8 @@ public partial class MainWindow : FluentWindow
             oldIcon?.Dispose();
         }
 
-        // Security page status
-        bool hasId = File.Exists(WatchKeyBackend.IdPubPath);
-        bool hasVp = File.Exists(WatchKeyBackend.VaultPubPath);
         bool hasVault = File.Exists(WatchKeyBackend.VaultPath);
-        LblSecVaultState.Text = $"身份公钥：{(hasId ? "已就绪" : "缺失")}  ·  手表 RSA 公钥：{(hasVp ? "已验签" : "未拉取")}  ·  密码保险库：{(hasVault ? "已封存" : "未封存")}";
+        LblSecVaultState.Text = hasVault ? "已加密保存（仅本机与配对手表可解开）" : "尚未设置，点击右侧按钮保存电脑密码";
     }
 
     private void RefreshLogs()
@@ -285,11 +273,11 @@ public partial class MainWindow : FluentWindow
             _trayAutoLockItem.Checked = _cfg.AutoLock;
             Task.Run(() =>
             {
-                var (rc, output) = WatchKeyBackend.ControlService("restart");
+                var (rc, _) = WatchKeyBackend.ControlService("restart");
                 Dispatcher.Invoke(() =>
                 {
-                    if (rc == 0) Notify(title, "配置已保存，后台服务已平滑重启生效。");
-                    else Notify(title, $"配置已保存，但服务重启返回 {rc}：{output}", ControlAppearance.Danger);
+                    if (rc == 0) Notify(title, "设置已保存并立即生效。");
+                    else Notify("保存异常", "设置已写入，但重启后台服务失败。", ControlAppearance.Danger);
                     RefreshLiveState();
                 });
             });
@@ -312,7 +300,7 @@ public partial class MainWindow : FluentWindow
     {
         if (_loadingUi || sender is not NumberBox nb || nb.Value == null) return;
         _cfg.PostLockCooldownSec = (int)Math.Round(nb.Value.Value);
-        SaveConfigAndRestartSilent("冷却时间已更新");
+        SaveConfigAndRestartSilent("等待时间已更新");
     }
 
     private void TglAutoStart_Click(object sender, RoutedEventArgs e)
@@ -321,7 +309,7 @@ public partial class MainWindow : FluentWindow
         {
             bool enable = TglAutoStart.IsChecked == true;
             WatchKeyBackend.SetAutoStart(enable);
-            Notify("开机自启", enable ? "已开启开机托盘自启。" : "已关闭开机托盘自启。");
+            Notify("开机自启", enable ? "已开启开机显示托盘图标。" : "已关闭开机显示托盘图标。");
         }
         catch (Exception ex)
         {
@@ -334,8 +322,9 @@ public partial class MainWindow : FluentWindow
         if (sender is not Wpf.Ui.Controls.Button btn) return;
         string mode = btn.Tag?.ToString() ?? "Balanced";
         int near = -62, pre = -72, far = -80;
-        if (mode == "Tight") { near = -54; pre = -64; far = -72; }
-        else if (mode == "Relaxed") { near = -70; pre = -78; far = -86; }
+        string label = "正常距离";
+        if (mode == "Tight") { near = -54; pre = -64; far = -72; label = "贴近电脑"; }
+        else if (mode == "Relaxed") { near = -70; pre = -78; far = -86; label = "较远提前"; }
 
         _loadingUi = true;
         SldNear.Value = near; NumNear.Value = near;
@@ -346,14 +335,14 @@ public partial class MainWindow : FluentWindow
         _loadingUi = false;
 
         CollectDistanceAndAdvancedToConfig();
-        SaveConfigAndRestartSilent($"已切换「{(mode == "Tight" ? "紧凑" : mode == "Relaxed" ? "宽松" : "平衡")}」预设");
+        SaveConfigAndRestartSilent($"已切换为「{label}」");
     }
 
     private void BtnCalibNear_Click(object sender, RoutedEventArgs e)
     {
         if (_lastLive == null || _lastLive.LastSeenAgeMs < 0 || _lastLive.LastSeenAgeMs > 15000 || _lastLive.SmoothedRssi <= -120)
         {
-            Notify("无法校准", "当前未检测到手表广播，请靠近电脑后再试。", ControlAppearance.Danger);
+            Notify("未检测到手表", "请戴着手表靠近电脑后再点击校准。", ControlAppearance.Danger);
             return;
         }
         int near = Math.Clamp(_lastLive.SmoothedRssi - 6, -85, -35);
@@ -363,15 +352,15 @@ public partial class MainWindow : FluentWindow
         SldPre.Value = pre; NumPre.Value = pre;
         UpdatePresetHighlight();
         _loadingUi = false;
-        PendingBar.Visibility = Visibility.Visible;
-        Notify("已填入靠近校准值", $"靠近阈值设为 {near} dBm，点击底部「应用更改」生效。");
+        CollectDistanceAndAdvancedToConfig();
+        SaveConfigAndRestartSilent("已将当前位置设为解锁距离");
     }
 
     private void BtnCalibFar_Click(object sender, RoutedEventArgs e)
     {
         if (_lastLive == null || _lastLive.LastSeenAgeMs < 0 || _lastLive.LastSeenAgeMs > 15000 || _lastLive.SmoothedRssi <= -120)
         {
-            Notify("无法校准", "当前未检测到手表广播。", ControlAppearance.Danger);
+            Notify("未检测到手表", "请保持手表开启广播后再校准。", ControlAppearance.Danger);
             return;
         }
         int far = Math.Clamp(_lastLive.SmoothedRssi - 4, -98, -55);
@@ -379,8 +368,8 @@ public partial class MainWindow : FluentWindow
         SldFar.Value = far; NumFar.Value = far;
         UpdatePresetHighlight();
         _loadingUi = false;
-        PendingBar.Visibility = Visibility.Visible;
-        Notify("已填入远离校准值", $"远离阈值设为 {far} dBm，点击底部「应用更改」生效。");
+        CollectDistanceAndAdvancedToConfig();
+        SaveConfigAndRestartSilent("已将当前位置设为锁屏距离");
     }
 
     private void DistanceSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -425,13 +414,13 @@ public partial class MainWindow : FluentWindow
     {
         CollectDistanceAndAdvancedToConfig();
         PendingBar.Visibility = Visibility.Collapsed;
-        SaveConfigAndRestartSilent("参数已应用");
+        SaveConfigAndRestartSilent("设置已应用");
     }
 
     private async void BtnRestartSvc_Click(object sender, RoutedEventArgs e)
     {
-        var (rc, outStr) = await Task.Run(() => WatchKeyBackend.ControlService("restart"));
-        Notify(rc == 0 ? "重启成功" : "重启失败", rc == 0 ? "WatchKeyService 已重启。" : outStr, rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
+        var (rc, _) = await Task.Run(() => WatchKeyBackend.ControlService("restart"));
+        Notify(rc == 0 ? "已重启服务" : "重启失败", rc == 0 ? "后台服务已恢复运行。" : "请检查系统权限或日志。", rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
         RefreshLiveState();
     }
 
@@ -439,27 +428,27 @@ public partial class MainWindow : FluentWindow
     {
         var (_, status) = WatchKeyBackend.GetServiceState();
         string action = status == "运行中" ? "stop" : "start";
-        var (rc, outStr) = await Task.Run(() => WatchKeyBackend.ControlService(action));
-        Notify(rc == 0 ? "操作成功" : "操作失败", rc == 0 ? $"服务已{(action == "stop" ? "停止" : "启动")}。" : outStr, rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
+        var (rc, _) = await Task.Run(() => WatchKeyBackend.ControlService(action));
+        Notify(rc == 0 ? "操作成功" : "操作失败", rc == 0 ? (action == "stop" ? "后台服务已暂停。" : "后台服务已启动。") : "请检查系统权限。", rc == 0 ? ControlAppearance.Success : ControlAppearance.Danger);
         RefreshLiveState();
     }
 
     private async void BtnUnwrapTest_Click(object sender, RoutedEventArgs e)
     {
-        Notify("正在测试", "正在通过经典蓝牙 RFCOMM 请求手表解包...");
+        Notify("正在测试", "正在连接手表验证解锁能力...");
         string addr = _cfg.WatchBtAddr;
-        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"unwrap-test --addr {addr}"));
-        if (rc == 0) Notify("真手表解包通过", stdout);
-        else Notify("解包测试失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
+        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"unwrap-test --addr {addr}"));
+        if (rc == 0) Notify("测试通过", "手表连接与解锁验证一切正常！");
+        else Notify("测试未通过", "请确认手表已佩戴、已解锁并靠近电脑。", ControlAppearance.Danger);
     }
 
     private async void BtnEnroll_Click(object sender, RoutedEventArgs e)
     {
-        Notify("正在拉取公钥", "请保持手表在腕并靠近电脑...");
+        Notify("正在配对", "请保持手表佩戴并靠近电脑...");
         string addr = _cfg.WatchBtAddr;
-        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"enroll --addr {addr}"));
-        if (rc == 0) Notify("手表公钥验签成功", stdout);
-        else Notify("拉取公钥失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
+        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"enroll --addr {addr}"));
+        if (rc == 0) Notify("配对成功", "已重新同步手表安全密钥。");
+        else Notify("配对失败", "请确认手表蓝牙已连接且已解锁。", ControlAppearance.Danger);
         RefreshLiveState();
     }
 
@@ -468,16 +457,16 @@ public partial class MainWindow : FluentWindow
         var userBox = new Wpf.Ui.Controls.TextBox { Text = Environment.UserName, Margin = new Thickness(0, 4, 0, 12) };
         var pwdBox = new Wpf.Ui.Controls.PasswordBox { Margin = new Thickness(0, 4, 0, 6) };
         var panel = new StackPanel { Width = 340 };
-        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "本地 Windows 用户名", FontSize = 12, Opacity = 0.7 });
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "电脑用户名", FontSize = 12, Opacity = 0.7 });
         panel.Children.Add(userBox);
-        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "Windows 登录密码（仅内存加密封存，不落盘）", FontSize = 12, Opacity = 0.7 });
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "电脑登录密码（加密保存，仅手表靠近时解锁）", FontSize = 12, Opacity = 0.7 });
         panel.Children.Add(pwdBox);
 
         var dialog = new ContentDialog
         {
-            Title = "更新密码保险库",
+            Title = "修改电脑登录密码",
             Content = panel,
-            PrimaryButtonText = "加密封存",
+            PrimaryButtonText = "保存",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary
         };
@@ -491,14 +480,14 @@ public partial class MainWindow : FluentWindow
 
         if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pw))
         {
-            Notify("输入不完整", "用户名和密码均不能为空。", ControlAppearance.Danger);
+            Notify("输入不完整", "请输入用户名和登录密码。", ControlAppearance.Danger);
             return;
         }
 
-        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"seal --username \"{user}\"", pw));
+        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli($"seal --username \"{user}\"", pw));
         pw = string.Empty;
-        if (rc == 0) Notify("封存成功", $"已为 {user} 更新密码保险库。");
-        else Notify("封存失败", string.IsNullOrWhiteSpace(stderr) ? stdout : stderr, ControlAppearance.Danger);
+        if (rc == 0) Notify("保存成功", "已更新登录密码，锁屏时即可用手表解锁。");
+        else Notify("保存失败", "请先点击「重新配对手表」后再试。", ControlAppearance.Danger);
         RefreshLiveState();
     }
 
@@ -509,7 +498,7 @@ public partial class MainWindow : FluentWindow
             bool enable = TglCpReg.IsChecked == true;
             if (enable) WatchKeyBackend.RegisterCredentialProvider();
             else WatchKeyBackend.UnregisterCredentialProvider();
-            Notify("锁屏组件", enable ? "已注册 WatchKeyCredentialProvider.dll。" : "已卸载锁屏组件注册表项（不影响系统自带 PIN/密码）。");
+            Notify("锁屏解锁支持", enable ? "已开启锁屏手表解锁。" : "已关闭锁屏手表解锁（仍可用密码或 PIN 登录）。");
         }
         catch (Exception ex)
         {
