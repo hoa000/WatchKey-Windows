@@ -1,0 +1,90 @@
+
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black"
+    tools:theme="@style/Theme.WatchKey">
+
+    <!-- OPPO 标题栏 -->
+    <com.heytap.wearable.support.widget.HeyMainTitleBar
+        android:id="@+id/title_bar"
+        android:layout_width="177dp"
+        android:layout_height="59dp"
+        app:heyShowClock="true"
+        app:heyText="WatchKey"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- 中间内容区域 -->
+    <LinearLayout
+        android:id="@+id/content_container"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="8dp"
+        android:orientation="vertical"
+        android:gravity="center"
+        app:layout_constraintTop_toBottomOf="@id/title_bar"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintVertical_bias="0.5">
+
+        <!-- 广播状态 -->
+        <TextView
+            android:id="@+id/tv_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:maxLines="2"
+            android:text="尚未开始广播"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <!-- 广播启停共用按钮 -->
+        <com.heytap.wearable.support.widget.HeyShapeButton
+            android:id="@+id/btn_start"
+            style="@style/HeySmallShapeButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:minHeight="40dp"
+            android:layout_marginTop="12dp"
+            android:text="开始广播" />
+
+        <!-- 解锁确认弹窗开关（OPPO 官方 HeySwitch） -->
+        <LinearLayout
+            android:id="@+id/row_confirm_popup"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:text="解锁确认弹窗"
+                android:textColor="#D9D9D9"
+                android:textSize="11sp" />
+
+            <com.heytap.wearable.support.widget.HeySwitch
+                android:id="@+id/switch_confirm_popup"
+                style="@style/HeySwitchStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
+
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

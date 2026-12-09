@@ -19,9 +19,10 @@ Experiments/Session0BtProbe/build-x64/
 WatchKeyManager/bin/
 WatchKeyManager/obj/
 WatchKeyManager/publish/
-WatchKeyInstaller/bin/
-WatchKeyInstaller/obj/
-WatchKeyInstaller/publish/
-WatchKeyInstaller/payload-stage/
-WatchKeyInstaller/payload.zip
+WatchApp/build/
+WatchApp/app/build/
+WatchApp/.gradle/
+WatchApp/.idea/
+WatchApp/.kotlin/
+WatchApp/local.properties
 dist/
