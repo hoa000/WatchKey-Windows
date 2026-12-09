@@ -1,0 +1,4 @@
+LIBRARY WatchKeyZeroProvider
+EXPORTS
+    DllCanUnloadNow   PRIVATE
+    DllGetClassObject PRIVATE

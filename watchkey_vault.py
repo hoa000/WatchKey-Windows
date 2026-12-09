@@ -1,0 +1,321 @@
+import argparse
+import base64
+import ctypes
+import ctypes.wintypes
+import getpass
+import hashlib
+import json
+import os
+import secrets
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from watchkey_bridge import (
+    calculate_fingerprint,
+    load_registered_public_key,
+    request_vault_exchange,
+    verify_signature,
+)
+
+PROJECT_DIR = Path(__file__).resolve().parent
+VAULT_PUBKEY_FILE = PROJECT_DIR / "watchkey_vault_pubkey.der"
+
+VAULT_PUBKEY_SIGN_DOMAIN = b"WatchKey vault pubkey v1\x00"
+VAULT_UNWRAP_SIGN_DOMAIN = b"WatchKey vault unwrap v1\x00"
+REWRAP_INFO = b"WatchKey vault rewrap v1"
+CREDENTIAL_AAD_PREFIX = b"WatchKey vault secret v1\x00"
+
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _dpapi_protect(data: bytes) -> bytes:
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), buf)
+    blob_out = DATA_BLOB()
+    if not crypt32.CryptProtectData(
+        ctypes.byref(blob_in),
+        "WatchKeyVault",
+        None,
+        None,
+        None,
+        0x01,  # CRYPTPROTECT_UI_FORBIDDEN
+        ctypes.byref(blob_out),
+    ):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(blob_out.pbData)
+
+
+def _dpapi_unprotect(data: bytes) -> bytes:
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), buf)
+    blob_out = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in),
+        None,
+        None,
+        None,
+        None,
+        0x01,
+        ctypes.byref(blob_out),
+    ):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(blob_out.pbData)
+
+
+def _wipe_bytearray(buf: bytearray) -> None:
+    for i in range(len(buf)):
+        buf[i] = 0
+
+
+def _default_vault_path() -> Path:
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+    d = local_app_data / "WatchKey"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "vault.bin"
+
+
+def enroll_vault_pubkey(max_rtt_ms: int = 2000) -> Path:
+    registered_key, identity_pub = load_registered_public_key()
+    fp = calculate_fingerprint(registered_key)
+    nonce = secrets.token_bytes(16)
+    req = b"\x02" + nonce
+
+    print(f"已加载身份公钥指纹：{fp}")
+    print("正在通过反向 BLE 通道向手表请求已签名的保险库公钥（watchkey_vault_wrap_v1）……")
+    resp, rtt_ms = request_vault_exchange(
+        req,
+        max_rtt_ms=max_rtt_ms if max_rtt_ms > 0 else None,
+    )
+
+    if len(resp) < 5 or resp[0] != 0x02:
+        raise RuntimeError(f"无效的 VAULTPUB 响应头（len={len(resp)}）")
+
+    pub_len = (resp[1] << 8) | resp[2]
+    if len(resp) < 3 + pub_len + 1:
+        raise RuntimeError("VAULTPUB 响应长度截断")
+
+    vault_pub_der = resp[3 : 3 + pub_len]
+    sig_len = resp[3 + pub_len]
+    sig = resp[4 + pub_len : 4 + pub_len + sig_len]
+
+    sign_input = (
+        VAULT_PUBKEY_SIGN_DOMAIN
+        + nonce
+        + hashlib.sha256(vault_pub_der).digest()
+    )
+    if not verify_signature(identity_pub, sig, sign_input):
+        raise RuntimeError("手表保险库公钥的 ECDSA 身份签名验证失败！")
+
+    pub_obj = serialization.load_der_public_key(vault_pub_der)
+    if not isinstance(pub_obj, rsa.RSAPublicKey) or pub_obj.key_size != 2048:
+        raise RuntimeError("保险库公钥不是预期的 RSA-2048 公钥")
+
+    VAULT_PUBKEY_FILE.write_bytes(vault_pub_der)
+    vault_fp = hashlib.sha256(vault_pub_der).hexdigest()[:16].upper()
+    print(f"[成功] 已验证并保存手表保险库公钥：{VAULT_PUBKEY_FILE}")
+    print(f"  RSA-2048 长度：{len(vault_pub_der)} 字节，摘要前缀：{vault_fp}，纯 GATT RTT：{rtt_ms} ms")
+    return VAULT_PUBKEY_FILE
+
+
+def seal_secret(secret_bytes: bytes, vault_path: Path) -> None:
+    if not VAULT_PUBKEY_FILE.is_file():
+        raise FileNotFoundError(
+            f"未找到手表保险库公钥：{VAULT_PUBKEY_FILE}，请先运行 enroll-vault-key"
+        )
+
+    registered_key, _ = load_registered_public_key()
+    fp = calculate_fingerprint(registered_key)
+    vault_pub = serialization.load_der_public_key(VAULT_PUBKEY_FILE.read_bytes())
+
+    dek = bytearray(secrets.token_bytes(32))
+    try:
+        iv = secrets.token_bytes(12)
+        aad = CREDENTIAL_AAD_PREFIX + fp.encode("ascii")
+        enc_secret = AESGCM(bytes(dek)).encrypt(iv, secret_bytes, aad)
+
+        # 与 Android 11 Keystore OAEPWithSHA-256AndMGF1Padding 精确对齐
+        wrapped_dek = vault_pub.encrypt(
+            bytes(dek),
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA1()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )
+    finally:
+        _wipe_bytearray(dek)
+
+    envelope = {
+        "version": 1,
+        "identity_fingerprint": fp,
+        "iv_b64": base64.b64encode(iv).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(enc_secret).decode("ascii"),
+        "watch_wrapped_dek_b64": base64.b64encode(wrapped_dek).decode("ascii"),
+    }
+    protected_blob = _dpapi_protect(
+        json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    )
+    vault_path.parent.mkdir(parents=True, exist_ok=True)
+    vault_path.write_bytes(protected_blob)
+    print(f"[成功] 已生成信封加密保险库：{vault_path}（{len(protected_blob)} 字节，明文 DEK 未落盘）")
+
+
+def unwrap_secret_with_watch(
+    vault_path: Path,
+    max_rtt_ms: int = 1200,
+) -> tuple[bytearray, int | None]:
+    registered_key, identity_pub = load_registered_public_key()
+    fp = calculate_fingerprint(registered_key)
+
+    envelope = json.loads(_dpapi_unprotect(vault_path.read_bytes()).decode("utf-8"))
+    if envelope.get("identity_fingerprint") != fp:
+        raise RuntimeError("保险库绑定的设备指纹与当前注册公钥不一致")
+
+    iv = base64.b64decode(envelope["iv_b64"])
+    ciphertext = base64.b64decode(envelope["ciphertext_b64"])
+    wrapped_dek = base64.b64decode(envelope["watch_wrapped_dek_b64"])
+    if len(wrapped_dek) != 256:
+        raise RuntimeError(f"WrappedDEK 长度异常：{len(wrapped_dek)}")
+
+    # 生成一次性临时 ECDH P-256 密钥对（纯内存）
+    eph_priv = ec.generate_private_key(ec.SECP256R1())
+    pc_eph_pub = eph_priv.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    nonce = secrets.token_bytes(16)
+    req = b"\x01" + nonce + pc_eph_pub + wrapped_dek
+
+    resp, rtt_ms = request_vault_exchange(
+        req,
+        max_rtt_ms=max_rtt_ms if max_rtt_ms > 0 else None,
+    )
+
+    # [ver(1B)=0x01][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig]
+    if len(resp) < 1 + 65 + 12 + 48 + 2 or resp[0] != 0x01:
+        raise RuntimeError(f"无效的 UNWRAP 响应头（len={len(resp)}）")
+
+    envelope_blob = resp[1 : 1 + 65 + 12 + 48]
+    sig_len = resp[1 + 65 + 12 + 48]
+    sig = resp[2 + 65 + 12 + 48 : 2 + 65 + 12 + 48 + sig_len]
+
+    sign_input = (
+        VAULT_UNWRAP_SIGN_DOMAIN
+        + nonce
+        + hashlib.sha256(pc_eph_pub).digest()
+        + hashlib.sha256(envelope_blob).digest()
+    )
+    if not verify_signature(identity_pub, sig, sign_input):
+        raise RuntimeError("手表解包响应的 ECDSA 身份签名验证失败！")
+
+    watch_eph_pub_bytes = envelope_blob[0:65]
+    rewrap_iv = envelope_blob[65:77]
+    rewrap_ct = envelope_blob[77:125]
+
+    watch_eph_pub = ec.EllipticCurvePublicKey.from_encoded_point(
+        ec.SECP256R1(),
+        watch_eph_pub_bytes,
+    )
+    shared_secret = bytearray(eph_priv.exchange(ec.ECDH(), watch_eph_pub))
+    wrap_key = bytearray()
+    dek = bytearray()
+    try:
+        wrap_key = bytearray(
+            HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=nonce,
+                info=REWRAP_INFO,
+            ).derive(bytes(shared_secret))
+        )
+        dek = bytearray(
+            AESGCM(bytes(wrap_key)).decrypt(
+                rewrap_iv,
+                rewrap_ct,
+                REWRAP_INFO + nonce,
+            )
+        )
+        aad = CREDENTIAL_AAD_PREFIX + fp.encode("ascii")
+        plaintext = bytearray(AESGCM(bytes(dek)).decrypt(iv, ciphertext, aad))
+        return plaintext, rtt_ms
+    finally:
+        _wipe_bytearray(shared_secret)
+        _wipe_bytearray(wrap_key)
+        _wipe_bytearray(dek)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="WatchKey 信封加密密码保险库（手表参与解包 DEK）"
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_enroll = sub.add_parser("enroll-vault-key", help="从手表获取经身份签名的 RSA-2048 保险库公钥")
+    p_enroll.add_argument("--max-rtt-ms", type=int, default=2000)
+
+    p_seal = sub.add_parser("seal-test", help="使用测试载荷生成信封加密 vault.bin")
+    p_seal.add_argument("--vault", type=Path, default=_default_vault_path())
+    p_seal.add_argument("--test-secret", type=str, default=None, help="仅用于无敏感测试的占位明文")
+
+    p_unwrap = sub.add_parser("unwrap-test", help="通过手表解包 DEK 并验证内存瞬时解密")
+    p_unwrap.add_argument("--vault", type=Path, default=_default_vault_path())
+    p_unwrap.add_argument("--expect", type=str, default=None, help="期望匹配的测试占位明文")
+    p_unwrap.add_argument("--max-rtt-ms", type=int, default=1200)
+
+    args = parser.parse_args()
+
+    if args.cmd == "enroll-vault-key":
+        enroll_vault_pubkey(max_rtt_ms=args.max_rtt_ms)
+        return 0
+
+    if args.cmd == "seal-test":
+        if args.test_secret is not None:
+            secret = args.test_secret.encode("utf-8")
+        else:
+            secret = getpass.getpass("请输入测试载荷（不回显）: ").encode("utf-8")
+        seal_secret(secret, args.vault)
+        return 0
+
+    if args.cmd == "unwrap-test":
+        plaintext, rtt_ms = unwrap_secret_with_watch(
+            args.vault,
+            max_rtt_ms=args.max_rtt_ms,
+        )
+        try:
+            length = len(plaintext)
+            matched = (
+                args.expect is None
+                or bytes(plaintext) == args.expect.encode("utf-8")
+            )
+            print(
+                f"[成功] 手表解包 DEK 并在内存中完成解密！明文长度={length} 字节，"
+                f"校验匹配={matched}，纯 GATT RTT={rtt_ms} ms"
+            )
+            return 0 if matched else 1
+        finally:
+            _wipe_bytearray(plaintext)
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
