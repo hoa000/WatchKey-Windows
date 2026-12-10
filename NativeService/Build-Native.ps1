@@ -26,8 +26,8 @@ foreach ($line in $envLines) {
     }
 }
 
-$commonFlags = @("/nologo", "/utf-8", "/std:c++20", "/O2", "/W4", "/WX", "/EHsc", "/DUNICODE", "/D_UNICODE", "/guard:cf")
-$linkHardening = @("/MACHINE:X64", "/GUARD:CF", "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA")
+$commonFlags = @("/nologo", "/utf-8", "/std:c++20", "/O2", "/W4", "/WX", "/EHsc", "/DUNICODE", "/D_UNICODE", "/guard:cf", "/sdl", "/Qspectre")
+$linkHardening = @("/MACHINE:X64", "/GUARD:CF", "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA", "/CETCOMPAT")
 
 $targets = @(
     @{
@@ -67,4 +67,17 @@ if ((Test-Path -LiteralPath $cpSrc) -and (Test-Path -LiteralPath $cpDef)) {
     }
     Write-Output "Built: $cpDll"
     Write-Output ("SHA256: " + (Get-FileHash -Algorithm SHA256 -LiteralPath $cpDll).Hash)
+}
+
+$testSrc = Join-Path $dir "WatchKeyCryptoTests.cpp"
+if (Test-Path -LiteralPath $testSrc) {
+    $testExe = Join-Path $outDir "WatchKeyCryptoTests.exe"
+    & cl.exe @commonFlags "/Fo$outDir\" "/Fe$testExe" $testSrc /link @linkHardening bcrypt.lib crypt32.lib advapi32.lib
+    if ($LASTEXITCODE -ne 0) {
+        throw "Build failed for WatchKeyCryptoTests.exe"
+    }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "WatchKeyCryptoTests failed"
+    }
 }

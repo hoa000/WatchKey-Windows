@@ -189,27 +189,62 @@ inline std::string CalculateFingerprint(const std::vector<uint8_t>& spkiDer) {
     return out;
 }
 
-// Parse ASN.1 DER ECDSA signature into raw 64-byte (r || s) for P-256
+// Strict ASN.1 DER length reader (rejects non-minimal encodings)
+inline bool ReadDerLengthStrict(const uint8_t* der, size_t len, size_t& pos, size_t& outLen) {
+    if (pos >= len) return false;
+    uint8_t first = der[pos++];
+    if ((first & 0x80) == 0) {
+        outLen = first;
+        return pos + outLen <= len;
+    }
+    size_t nb = first & 0x7F;
+    if (nb == 0 || nb > 4 || pos + nb > len) return false;
+    // Minimal length encoding: first length byte must not be 0x00
+    if (der[pos] == 0x00) return false;
+    size_t val = 0;
+    for (size_t i = 0; i < nb; ++i) {
+        val = (val << 8) | der[pos++];
+    }
+    // Long form must only be used for lengths >= 128
+    if (val < 128) return false;
+    if (pos + val > len) return false;
+    outLen = val;
+    return true;
+}
+
+// Parse strict ASN.1 DER ECDSA signature into raw 64-byte (r || s) for P-256
 inline bool ParseDerEcdsaSigP256(const uint8_t* der, size_t len, uint8_t raw64[64]) {
     if (!der || len < 8 || der[0] != 0x30) return false;
     size_t pos = 1;
-    size_t seqLen = der[pos++];
-    if (seqLen & 0x80) {
-        size_t lenBytes = seqLen & 0x7F;
-        if (lenBytes == 0 || lenBytes > 2 || pos + lenBytes > len) return false;
-        seqLen = 0;
-        for (size_t i = 0; i < lenBytes; ++i) seqLen = (seqLen << 8) | der[pos++];
-    }
+    size_t seqLen = 0;
+    if (!ReadDerLengthStrict(der, len, pos, seqLen)) return false;
     if (pos + seqLen != len) return false;
 
     auto readInt = [&](uint8_t dst[32]) -> bool {
-        if (pos + 2 > len || der[pos++] != 0x02) return false;
-        size_t intLen = der[pos++];
-        if (intLen == 0 || pos + intLen > len) return false;
+        if (pos >= len || der[pos++] != 0x02) return false;
+        size_t intLen = 0;
+        if (!ReadDerLengthStrict(der, len, pos, intLen)) return false;
+        if (intLen == 0) return false;
         const uint8_t* p = der + pos;
         pos += intLen;
-        while (intLen > 0 && *p == 0x00) { ++p; --intLen; }
-        if (intLen > 32) return false;
+
+        // Negative integer is forbidden in ECDSA (r, s > 0)
+        if (p[0] & 0x80) return false;
+        // Leading 0x00 is only valid if followed by a byte with MSB set
+        if (intLen > 1 && p[0] == 0x00) {
+            if ((p[1] & 0x80) == 0) return false;
+            ++p;
+            --intLen;
+        }
+        if (intLen == 0 || intLen > 32) return false;
+
+        // Reject r == 0 or s == 0
+        bool allZero = true;
+        for (size_t i = 0; i < intLen; ++i) {
+            if (p[i] != 0) { allZero = false; break; }
+        }
+        if (allZero) return false;
+
         std::memset(dst, 0, 32);
         std::memcpy(dst + (32 - intLen), p, intLen);
         return true;
@@ -443,41 +478,52 @@ inline SecureBytes Aes256GcmDecrypt(
     return pt;
 }
 
-// Parse RSA-2048 SubjectPublicKeyInfo DER -> modulus & public exponent
+// Parse strict RSA-2048 SubjectPublicKeyInfo DER -> modulus & public exponent
 inline bool ParseRsaSpkiDer(const std::vector<uint8_t>& der, std::vector<uint8_t>& modulus, std::vector<uint8_t>& exponent) {
+    // OID 1.2.840.113549.1.1.1 (rsaEncryption) + ASN.1 NULL
+    static constexpr uint8_t kRsaAlgIdContent[13] = {
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
+        0x05, 0x00
+    };
     size_t pos = 0;
     auto readTlv = [&](uint8_t expectedTag, size_t& contentEnd) -> bool {
         if (pos >= der.size() || der[pos++] != expectedTag) return false;
-        if (pos >= der.size()) return false;
-        size_t len = der[pos++];
-        if (len & 0x80) {
-            size_t nb = len & 0x7F;
-            if (nb == 0 || nb > 4 || pos + nb > der.size()) return false;
-            len = 0;
-            for (size_t i = 0; i < nb; ++i) len = (len << 8) | der[pos++];
-        }
-        if (pos + len > der.size()) return false;
-        contentEnd = pos + len;
+        size_t contentLen = 0;
+        if (!ReadDerLengthStrict(der.data(), der.size(), pos, contentLen)) return false;
+        contentEnd = pos + contentLen;
         return true;
     };
 
     size_t outerEnd = 0, algEnd = 0, bitStrEnd = 0, rsaSeqEnd = 0, modEnd = 0, expEnd = 0;
-    if (!readTlv(0x30, outerEnd)) return false;
+    if (!readTlv(0x30, outerEnd) || outerEnd != der.size()) return false;
     if (!readTlv(0x30, algEnd)) return false;
-    pos = algEnd; // skip AlgorithmIdentifier
-    if (!readTlv(0x03, bitStrEnd)) return false;
+    if (algEnd - pos != sizeof(kRsaAlgIdContent) ||
+        std::memcmp(der.data() + pos, kRsaAlgIdContent, sizeof(kRsaAlgIdContent)) != 0) {
+        return false;
+    }
+    pos = algEnd;
+
+    if (!readTlv(0x03, bitStrEnd) || bitStrEnd != outerEnd) return false;
     if (pos >= bitStrEnd || der[pos++] != 0x00) return false; // unused bits = 0
-    if (!readTlv(0x30, rsaSeqEnd)) return false;
+    if (!readTlv(0x30, rsaSeqEnd) || rsaSeqEnd != bitStrEnd) return false;
 
     if (!readTlv(0x02, modEnd)) return false;
-    while (pos < modEnd && der[pos] == 0x00) ++pos;
+    if (pos >= modEnd || (der[pos] & 0x80)) return false;
+    if (modEnd - pos > 1 && der[pos] == 0x00) {
+        if ((der[pos + 1] & 0x80) == 0) return false;
+        ++pos;
+    }
     modulus.assign(der.begin() + pos, der.begin() + modEnd);
     pos = modEnd;
 
-    if (!readTlv(0x02, expEnd)) return false;
-    while (pos < expEnd && der[pos] == 0x00) ++pos;
+    if (!readTlv(0x02, expEnd) || expEnd != rsaSeqEnd) return false;
+    if (pos >= expEnd || (der[pos] & 0x80)) return false;
+    if (expEnd - pos > 1 && der[pos] == 0x00) {
+        if ((der[pos + 1] & 0x80) == 0) return false;
+        ++pos;
+    }
     exponent.assign(der.begin() + pos, der.begin() + expEnd);
-    return modulus.size() == 256 && !exponent.empty();
+    return modulus.size() == 256 && !exponent.empty() && exponent.size() <= 4;
 }
 
 // RFC 8017 MGF1 with SHA-1 (matches Android Keystore OAEPWithSHA-256AndMGF1Padding)
@@ -624,20 +670,145 @@ inline void WriteFileBytes(const std::wstring& path, const uint8_t* data, size_t
     if (!ofs) throw std::runtime_error("Failed to write file");
 }
 
-// Binary vault envelope stored inside DPAPI LOCAL_MACHINE blob
+// PC Identity ECDSA P-256 keypair (CNG BCRYPT_ECCPRIVATE_BLOB protected at rest by DPAPI LOCAL_MACHINE)
+inline SecureBytes GenerateEcdsaP256PrivateBlob() {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0);
+    if (!NT_SUCCESS(st)) throw std::runtime_error("BCryptOpenAlgorithmProvider(ECDSA_P256) failed");
+
+    st = BCryptGenerateKeyPair(hAlg, &hKey, 256, 0);
+    if (NT_SUCCESS(st)) st = BCryptFinalizeKeyPair(hKey, 0);
+    if (!NT_SUCCESS(st)) {
+        if (hKey) BCryptDestroyKey(hKey);
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        throw std::runtime_error("Failed to generate PC ECDSA P-256 keypair");
+    }
+
+    DWORD cbBlob = 0;
+    st = BCryptExportKey(hKey, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &cbBlob, 0);
+    SecureBytes blob(cbBlob);
+    if (NT_SUCCESS(st)) {
+        st = BCryptExportKey(hKey, nullptr, BCRYPT_ECCPRIVATE_BLOB, blob.data.data(), cbBlob, &cbBlob, 0);
+    }
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    if (!NT_SUCCESS(st) || blob.data.size() != sizeof(BCRYPT_ECCKEY_BLOB) + 96) {
+        blob.Wipe();
+        throw std::runtime_error("BCryptExportKey(ECDSA_PRIVATE) failed");
+    }
+    return blob;
+}
+
+inline std::array<uint8_t, 65> ExtractEcdsaP256PublicUncompressed(const SecureBytes& privBlob) {
+    if (privBlob.data.size() != sizeof(BCRYPT_ECCKEY_BLOB) + 96) {
+        throw std::runtime_error("Invalid PC ECDSA P-256 private blob size");
+    }
+    std::array<uint8_t, 65> pub{};
+    pub[0] = 0x04;
+    std::memcpy(pub.data() + 1, privBlob.data.data() + sizeof(BCRYPT_ECCKEY_BLOB), 64);
+    return pub;
+}
+
+inline std::array<uint8_t, 64> SignEcdsaP256Raw64(
+    const SecureBytes& privBlob,
+    const uint8_t* message, size_t messageLen)
+{
+    if (privBlob.data.size() != sizeof(BCRYPT_ECCKEY_BLOB) + 96) {
+        throw std::runtime_error("Invalid PC ECDSA P-256 private blob");
+    }
+    auto hash = Sha256(message, messageLen);
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0);
+    if (!NT_SUCCESS(st)) throw std::runtime_error("BCryptOpenAlgorithmProvider(ECDSA_P256) failed");
+
+    st = BCryptImportKeyPair(
+        hAlg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &hKey,
+        const_cast<PUCHAR>(privBlob.data.data()), static_cast<ULONG>(privBlob.data.size()), 0);
+    if (!NT_SUCCESS(st)) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        throw std::runtime_error("BCryptImportKeyPair(ECDSA_PRIVATE) failed");
+    }
+
+    std::array<uint8_t, 64> rawSig{};
+    DWORD cbSig = 0;
+    st = BCryptSignHash(hKey, nullptr, hash.data(), static_cast<ULONG>(hash.size()),
+                        rawSig.data(), static_cast<ULONG>(rawSig.size()), &cbSig, 0);
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    if (!NT_SUCCESS(st) || cbSig != 64) {
+        throw std::runtime_error("BCryptSignHash(ECDSA_P256) failed");
+    }
+    return rawSig;
+}
+
+inline SecureBytes LoadPcIdentityKey(const std::wstring& path) {
+    auto protectedBlob = ReadFileBytes(path);
+    return DpapiUnprotectMachine(protectedBlob.data(), protectedBlob.size());
+}
+
+inline SecureBytes LoadOrCreatePcIdentityKey(const std::wstring& path) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return LoadPcIdentityKey(path);
+    }
+    auto privBlob = GenerateEcdsaP256PrivateBlob();
+    auto protectedBlob = DpapiProtectMachine(privBlob.data.data(), privBlob.data.size());
+    WriteFileBytes(path, protectedBlob.data(), protectedBlob.size());
+    return privBlob;
+}
+
+inline std::string ReadWindowsMachineGuid() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) {
+        throw std::runtime_error("Failed to open Cryptography registry key for MachineGuid");
+    }
+    wchar_t buf[128]{};
+    DWORD cb = sizeof(buf);
+    DWORD type = 0;
+    LONG rc = RegQueryValueExW(hKey, L"MachineGuid", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &cb);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS || type != REG_SZ || buf[0] == L'\0') {
+        throw std::runtime_error("Failed to read MachineGuid from registry");
+    }
+    std::string out;
+    for (size_t i = 0; buf[i] != L'\0'; ++i) {
+        out.push_back(static_cast<char>(buf[i] & 0x7F));
+    }
+    return out;
+}
+
+inline std::string WideToUtf8(const wchar_t* s) {
+    if (!s || !*s) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+// Binary vault envelope stored inside DPAPI LOCAL_MACHINE blob (v3: includes userSid for AAD binding)
 struct VaultEnvelope {
     std::string identityFingerprint;
+    std::string userSid;
     std::array<uint8_t, 12> iv{};
     std::array<uint8_t, 256> wrappedDek{};
     std::vector<uint8_t> ciphertext; // AES-256-GCM(DEK, WatchKeyCredentialPayload) || 16B tag
 
     std::vector<uint8_t> Serialize() const {
         std::vector<uint8_t> out;
-        out.insert(out.end(), {'W', 'K', 'V', '2'});
+        out.insert(out.end(), {'W', 'K', 'V', '3'});
         uint16_t fpLen = static_cast<uint16_t>(identityFingerprint.size());
         out.push_back(static_cast<uint8_t>((fpLen >> 8) & 0xFF));
         out.push_back(static_cast<uint8_t>(fpLen & 0xFF));
         out.insert(out.end(), identityFingerprint.begin(), identityFingerprint.end());
+        uint16_t sidLen = static_cast<uint16_t>(userSid.size());
+        out.push_back(static_cast<uint8_t>((sidLen >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(sidLen & 0xFF));
+        out.insert(out.end(), userSid.begin(), userSid.end());
         out.insert(out.end(), iv.begin(), iv.end());
         out.insert(out.end(), wrappedDek.begin(), wrappedDek.end());
         uint32_t ctLen = static_cast<uint32_t>(ciphertext.size());
@@ -650,18 +821,27 @@ struct VaultEnvelope {
     }
 
     static VaultEnvelope Deserialize(const uint8_t* buf, size_t len) {
-        if (len < 6 || std::memcmp(buf, "WKV2", 4) != 0) {
-            throw std::runtime_error("Invalid vault envelope magic");
+        if (len < 8 || std::memcmp(buf, "WKV3", 4) != 0) {
+            throw std::runtime_error("Unsupported or legacy vault format (please re-seal password)");
         }
         size_t pos = 4;
         uint16_t fpLen = static_cast<uint16_t>((buf[pos] << 8) | buf[pos + 1]);
         pos += 2;
-        if (pos + fpLen + 12 + 256 + 4 > len) {
-            throw std::runtime_error("Truncated vault envelope");
+        if (pos + fpLen + 2 > len) {
+            throw std::runtime_error("Truncated vault envelope (fp)");
         }
         VaultEnvelope env;
         env.identityFingerprint.assign(reinterpret_cast<const char*>(buf + pos), fpLen);
         pos += fpLen;
+
+        uint16_t sidLen = static_cast<uint16_t>((buf[pos] << 8) | buf[pos + 1]);
+        pos += 2;
+        if (pos + sidLen + 12 + 256 + 4 > len) {
+            throw std::runtime_error("Truncated vault envelope (body)");
+        }
+        env.userSid.assign(reinterpret_cast<const char*>(buf + pos), sidLen);
+        pos += sidLen;
+
         std::memcpy(env.iv.data(), buf + pos, 12);
         pos += 12;
         std::memcpy(env.wrappedDek.data(), buf + pos, 256);

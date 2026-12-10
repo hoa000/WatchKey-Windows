@@ -13,8 +13,11 @@ namespace watchkey::vault {
 
 inline constexpr char kVaultPubkeySignDomain[] = "WatchKey vault pubkey v1";  // + '\0'
 inline constexpr char kVaultUnwrapSignDomain[] = "WatchKey vault unwrap v1";  // + '\0'
+inline constexpr char kPcUnwrapSignDomain[]    = "WatchKey pc unwrap v1";     // + '\0'
 inline constexpr char kRewrapInfo[]            = "WatchKey vault rewrap v1";  // no '\0'
-inline constexpr char kCredentialAadPrefix[]   = "WatchKey vault secret v1";  // + '\0'
+inline constexpr char kCredentialAadPrefixV2[] = "WatchKey vault secret v2";  // + '\0'
+
+inline constexpr int64_t kConfirmedMaxRttMs = 15000;
 
 inline uint64_t ParseBtAddr(const std::wstring& s) {
     uint64_t val = 0;
@@ -33,14 +36,39 @@ inline uint64_t ParseBtAddr(const std::wstring& s) {
     return val;
 }
 
+inline std::vector<uint8_t> BuildCredentialAadV2(
+    const std::string& identityFp,
+    const std::string& machineGuid,
+    const std::string& userSid)
+{
+    std::vector<uint8_t> aad;
+    aad.insert(aad.end(), kCredentialAadPrefixV2, kCredentialAadPrefixV2 + sizeof(kCredentialAadPrefixV2));
+    aad.insert(aad.end(), identityFp.begin(), identityFp.end());
+    aad.push_back('|');
+    aad.insert(aad.end(), machineGuid.begin(), machineGuid.end());
+    aad.push_back('|');
+    aad.insert(aad.end(), userSid.begin(), userSid.end());
+    return aad;
+}
+
 inline std::vector<uint8_t> EnrollVaultPubKey(
     watchkey::rfcomm::RfcommClient& client,
     const std::vector<uint8_t>& identityPubDer,
     int64_t maxRttMs,
-    int64_t& outRttMs)
+    int64_t& outRttMs,
+    const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
 {
+    auto pcPrivBlob = watchkey::crypto::LoadOrCreatePcIdentityKey(pcKeyPath);
+    auto pcPub = watchkey::crypto::ExtractEcdsaP256PublicUncompressed(pcPrivBlob);
+    pcPrivBlob.Wipe();
+
     auto nonce = watchkey::crypto::RandomBytes(16);
-    auto ex = client.Exchange(kWatchKeyOpVaultPub, nonce, maxRttMs);
+    std::vector<uint8_t> reqPayload;
+    reqPayload.reserve(16 + 65);
+    reqPayload.insert(reqPayload.end(), nonce.begin(), nonce.end());
+    reqPayload.insert(reqPayload.end(), pcPub.begin(), pcPub.end());
+
+    auto ex = client.Exchange(kWatchKeyOpVaultPub, reqPayload, maxRttMs);
     if (!ex.ok) {
         throw std::runtime_error("VAULTPUB exchange failed: " + ex.error);
     }
@@ -85,12 +113,15 @@ inline void SealCredentialToVault(
     const std::wstring& vaultPath)
 {
     std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
+    std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
+    std::string userSid = watchkey::crypto::WideToUtf8(cred.userSid);
+    if (userSid.empty()) {
+        throw std::runtime_error("Credential userSid must not be empty");
+    }
+
     watchkey::crypto::SecureBytes dek(watchkey::crypto::RandomBytes(32));
     auto iv = watchkey::crypto::RandomBytes(12);
-
-    std::vector<uint8_t> aad;
-    aad.insert(aad.end(), kCredentialAadPrefix, kCredentialAadPrefix + sizeof(kCredentialAadPrefix));
-    aad.insert(aad.end(), fp.begin(), fp.end());
+    auto aad = BuildCredentialAadV2(fp, machineGuid, userSid);
 
     auto ciphertext = watchkey::crypto::Aes256GcmEncrypt(
         dek.data.data(),
@@ -110,6 +141,7 @@ inline void SealCredentialToVault(
 
     watchkey::crypto::VaultEnvelope env;
     env.identityFingerprint = fp;
+    env.userSid = userSid;
     std::memcpy(env.iv.data(), iv.data(), 12);
     std::memcpy(env.wrappedDek.data(), wrappedDek.data(), 256);
     env.ciphertext = std::move(ciphertext);
@@ -126,6 +158,7 @@ struct UnwrapResult {
     int64_t connectMs = 0;
     int64_t rttMs = 0;
     bool reusedPreconnect = false;
+    bool userConfirmed = false;
 
     ~UnwrapResult() {
         SecureZeroMemory(&cred, sizeof(cred));
@@ -137,11 +170,15 @@ inline void UnwrapCredentialWithWatch(
     const std::vector<uint8_t>& identityPubDer,
     const std::wstring& vaultPath,
     int64_t maxRttMs,
-    UnwrapResult& outResult)
+    UnwrapResult& outResult,
+    const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
 {
     SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
+    outResult.userConfirmed = false;
 
     std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
+    std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
+
     auto diskBlob = watchkey::crypto::ReadFileBytes(vaultPath);
     auto rawEnv = watchkey::crypto::DpapiUnprotectMachine(diskBlob.data(), diskBlob.size());
     auto env = watchkey::crypto::VaultEnvelope::Deserialize(rawEnv.data.data(), rawEnv.data.size());
@@ -151,17 +188,32 @@ inline void UnwrapCredentialWithWatch(
         throw std::runtime_error("Vault identity fingerprint mismatch");
     }
 
+    auto pcPrivBlob = watchkey::crypto::LoadPcIdentityKey(pcKeyPath);
+
     watchkey::crypto::EphemeralEcdhP256 eph;
     auto pcEphPub = eph.ExportPublicKeyUncompressed();
     auto nonce = watchkey::crypto::RandomBytes(16);
 
+    auto wrappedDekHash = watchkey::crypto::Sha256(env.wrappedDek.data(), env.wrappedDek.size());
+    std::vector<uint8_t> pcSignInput;
+    pcSignInput.reserve(sizeof(kPcUnwrapSignDomain) + 16 + 65 + 32);
+    pcSignInput.insert(pcSignInput.end(), kPcUnwrapSignDomain, kPcUnwrapSignDomain + sizeof(kPcUnwrapSignDomain));
+    pcSignInput.insert(pcSignInput.end(), nonce.begin(), nonce.end());
+    pcSignInput.insert(pcSignInput.end(), pcEphPub.begin(), pcEphPub.end());
+    pcSignInput.insert(pcSignInput.end(), wrappedDekHash.begin(), wrappedDekHash.end());
+
+    auto pcSigRaw64 = watchkey::crypto::SignEcdsaP256Raw64(pcPrivBlob, pcSignInput.data(), pcSignInput.size());
+    pcPrivBlob.Wipe();
+
     std::vector<uint8_t> payload;
-    payload.reserve(16 + 65 + 256);
+    payload.reserve(16 + 65 + 256 + 64);
     payload.insert(payload.end(), nonce.begin(), nonce.end());
     payload.insert(payload.end(), pcEphPub.begin(), pcEphPub.end());
     payload.insert(payload.end(), env.wrappedDek.begin(), env.wrappedDek.end());
+    payload.insert(payload.end(), pcSigRaw64.begin(), pcSigRaw64.end());
 
-    auto ex = client.Exchange(kWatchKeyOpUnwrap, payload, maxRttMs);
+    // Defer RTT limit enforcement until after watch signature verifies whether user confirmation popup was used.
+    auto ex = client.Exchange(kWatchKeyOpUnwrap, payload, 0);
     if (!ex.ok) {
         throw std::runtime_error(ex.error);
     }
@@ -169,18 +221,19 @@ inline void UnwrapCredentialWithWatch(
     outResult.rttMs = ex.rttMs;
     outResult.reusedPreconnect = ex.reusedPreconnect;
 
-    // [ver(1B)=0x01][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig]
+    // v2 response: [ver(1B)=0x02][flags(1B)][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig]
     const auto& resp = ex.data;
     constexpr size_t kEnvBlobLen = 65 + 12 + 48; // 125
-    if (resp.size() < 1 + kEnvBlobLen + 2 || resp[0] != 0x01) {
-        throw std::runtime_error("Invalid UNWRAP response header");
+    if (resp.size() < 2 + kEnvBlobLen + 2 || resp[0] != 0x02) {
+        throw std::runtime_error("Invalid UNWRAP v2 response header");
     }
-    const uint8_t* envBlob = resp.data() + 1;
-    uint8_t sigLen = resp[1 + kEnvBlobLen];
-    if (resp.size() < 2 + kEnvBlobLen + sigLen) {
+    uint8_t flags = resp[1];
+    const uint8_t* envBlob = resp.data() + 2;
+    uint8_t sigLen = resp[2 + kEnvBlobLen];
+    if (resp.size() < 3 + kEnvBlobLen + sigLen) {
         throw std::runtime_error("Truncated UNWRAP signature");
     }
-    const uint8_t* sig = resp.data() + 2 + kEnvBlobLen;
+    const uint8_t* sig = resp.data() + 3 + kEnvBlobLen;
 
     auto pcPubHash = watchkey::crypto::Sha256(pcEphPub.data(), pcEphPub.size());
     auto envBlobHash = watchkey::crypto::Sha256(envBlob, kEnvBlobLen);
@@ -189,10 +242,19 @@ inline void UnwrapCredentialWithWatch(
     signInput.insert(signInput.end(), kVaultUnwrapSignDomain, kVaultUnwrapSignDomain + sizeof(kVaultUnwrapSignDomain));
     signInput.insert(signInput.end(), nonce.begin(), nonce.end());
     signInput.insert(signInput.end(), pcPubHash.begin(), pcPubHash.end());
+    signInput.push_back(flags);
     signInput.insert(signInput.end(), envBlobHash.begin(), envBlobHash.end());
 
     if (!watchkey::crypto::VerifyEcdsaP256Der(identityPubDer, sig, sigLen, signInput.data(), signInput.size())) {
         throw std::runtime_error("UNWRAP ECDSA identity signature verification failed");
+    }
+
+    bool confirmedByUser = (flags & kWatchKeyUnwrapFlagUserConfirmed) != 0;
+    outResult.userConfirmed = confirmedByUser;
+    int64_t effectiveMaxRtt = confirmedByUser ? std::max<int64_t>(maxRttMs, kConfirmedMaxRttMs) : maxRttMs;
+    if (effectiveMaxRtt > 0 && ex.rttMs > effectiveMaxRtt) {
+        throw std::runtime_error(
+            "RFCOMM RTT exceeded limit (" + std::to_string(ex.rttMs) + "ms > " + std::to_string(effectiveMaxRtt) + "ms)");
     }
 
     const uint8_t* watchEphPub = envBlob;
@@ -224,10 +286,7 @@ inline void UnwrapCredentialWithWatch(
         throw std::runtime_error("Unwrapped DEK length is not 32 bytes");
     }
 
-    std::vector<uint8_t> credAad;
-    credAad.insert(credAad.end(), kCredentialAadPrefix, kCredentialAadPrefix + sizeof(kCredentialAadPrefix));
-    credAad.insert(credAad.end(), fp.begin(), fp.end());
-
+    auto credAad = BuildCredentialAadV2(fp, machineGuid, env.userSid);
     auto plaintext = watchkey::crypto::Aes256GcmDecrypt(
         dek.data.data(),
         env.iv.data(),
@@ -246,6 +305,10 @@ inline void UnwrapCredentialWithWatch(
     if (outResult.cred.version != 1) {
         SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
         throw std::runtime_error("Unsupported credential payload version");
+    }
+    if (watchkey::crypto::WideToUtf8(outResult.cred.userSid) != env.userSid) {
+        SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
+        throw std::runtime_error("Vault credential UserSID mismatch");
     }
 }
 

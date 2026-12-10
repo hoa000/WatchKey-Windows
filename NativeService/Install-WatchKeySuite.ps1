@@ -3,9 +3,10 @@
     Install WatchKey Native Suite (WatchKeyService + WatchKeyVaultCli + optional WatchKeyCredentialProvider.dll).
 #>
 param(
-    [string]$WatchBtAddr = "04:24:05:2A:E6:AC",
+    [string]$WatchBtAddr = "",
     [string]$SourceIdPub = "",
     [int]$AutoLock = 0,
+    [int]$AutoLockIdleSec = 15,
     [int]$PostLockCooldownSec = 5,
     [switch]$InstallCredentialProvider,
     [switch]$ConfirmHostInstall
@@ -78,6 +79,7 @@ near_samples=2
 far_samples=4
 far_timeout_sec=10
 lock_grace_sec=3
+auto_lock_idle_sec=$AutoLockIdleSec
 post_lock_cooldown_sec=$PostLockCooldownSec
 retry_cooldown_sec=3
 grant_ttl_sec=15
@@ -86,11 +88,11 @@ auto_lock=$AutoLock
 auto_submit=1
 id_pub_path=C:\ProgramData\WatchKey\watchkey_public_key.der
 vault_path=C:\ProgramData\WatchKey\vault.bin
-"@ | Set-Content -LiteralPath $cfgPath -Encoding ASCII
+"@ | Set-Content -LiteralPath $cfgPath -Encoding Unicode
 }
 
 $svcExe = Join-Path $installDir "WatchKeyService.exe"
-& sc.exe create WatchKeyService binPath= "`"$svcExe`"" start= auto obj= LocalSystem DisplayName= "WatchKey Native Bluetooth Auth Service" | Out-Host
+& sc.exe create WatchKeyService binPath= "`"$svcExe`"" start= auto depend= bthserv obj= LocalSystem DisplayName= "WatchKey Native Bluetooth Auth Service" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "sc create WatchKeyService failed" }
 
 & sc.exe failure WatchKeyService reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Host

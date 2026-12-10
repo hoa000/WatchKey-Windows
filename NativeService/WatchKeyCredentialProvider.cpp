@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
 #include <windows.h>
+#include <sddl.h>
 #include <unknwn.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
@@ -15,13 +16,12 @@
 
 #include "WatchKeyProtocol.h"
 
-// Stage 2: Credential Provider V2 MVP (VM Isolated Testing Only)
-// - Accepts ONLY CPUS_UNLOCK_WORKSTATION.
+// WatchKey Credential Provider V2
 // - Queries \\.\pipe\WatchKeyCpAuth (SYSTEM-only pipe) using SECURITY_IDENTIFICATION.
-// - Enumerates 0 credentials when no valid grant exists; enumerates 1 manual-submit tile
-//   (*pbAutoLogonWithDefault = FALSE) when a valid grant matches a user in SetUserArray.
-// - Consumes the one-time grant on manual submit, packs KERB_INTERACTIVE_UNLOCK_LOGON
-//   for Negotiate, and wipes all local plaintext buffers via SecureZeroMemory.
+// - Enumerates 0 credentials when no valid grant exists; enumerates 1 credential tile
+//   when a valid grant matches a user in SetUserArray.
+// - Consumes the one-time grant on submit, packs KERB_INTERACTIVE_UNLOCK_LOGON /
+//   KERB_INTERACTIVE_LOGON for Negotiate, and wipes all local plaintext buffers via SecureZeroMemory.
 
 namespace
 {
@@ -30,11 +30,41 @@ namespace
     void DllAddRef()  { InterlockedIncrement(&g_dllRefCount); }
     void DllRelease() { InterlockedDecrement(&g_dllRefCount); }
 
+    void EnsureSecureWatchKeyDir()
+    {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(WATCHKEY_DIR_SDDL, SDDL_REVISION_1, &sd, nullptr))
+        {
+            SECURITY_ATTRIBUTES sa = {};
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+            CreateDirectoryW(WATCHKEY_DATA_DIR, &sa);
+            LocalFree(sd);
+        }
+        else
+        {
+            CreateDirectoryW(WATCHKEY_DATA_DIR, nullptr);
+        }
+    }
+
     void CpDiagLog(const wchar_t* fmt, ...)
     {
-        CreateDirectoryW(L"C:\\ProgramData\\WatchKey", nullptr);
+        EnsureSecureWatchKeyDir();
+        const wchar_t* logPath = L"C:\\ProgramData\\WatchKey\\watchkey-cp.log";
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetFileAttributesExW(logPath, GetFileExInfoStandard, &fad))
+        {
+            ULARGE_INTEGER sz = {};
+            sz.LowPart = fad.nFileSizeLow;
+            sz.HighPart = fad.nFileSizeHigh;
+            if (sz.QuadPart >= 2ULL * 1024ULL * 1024ULL)
+            {
+                MoveFileExW(logPath, L"C:\\ProgramData\\WatchKey\\watchkey-cp.log.1", MOVEFILE_REPLACE_EXISTING);
+            }
+        }
         FILE* fp = nullptr;
-        if (_wfopen_s(&fp, L"C:\\ProgramData\\WatchKey\\watchkey-cp.log", L"a+, ccs=UTF-8") != 0 || fp == nullptr)
+        if (_wfopen_s(&fp, logPath, L"a+, ccs=UTF-8") != 0 || fp == nullptr)
         {
             return;
         }
@@ -141,7 +171,7 @@ namespace
         return hbmp;
     }
 
-    bool QueryMockPipe(
+    bool QueryAuthPipe(
         uint32_t command,
         WatchKeyCpResponse& outResp)
     {
@@ -309,10 +339,10 @@ namespace
         return S_OK;
     }
 
-    class WatchKeyStage2Credential final : public ICredentialProviderCredential2
+    class WatchKeyCredential final : public ICredentialProviderCredential2
     {
     public:
-        WatchKeyStage2Credential(
+        WatchKeyCredential(
             CREDENTIAL_PROVIDER_USAGE_SCENARIO usageScenario,
             const wchar_t* userSid,
             const wchar_t* username,
@@ -468,7 +498,7 @@ namespace
             if (pcpsiOptionalStatusIcon != nullptr) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
             WatchKeyCpResponse resp = {};
-            if (!QueryMockPipe(WATCHKEY_CP_CMD_CONSUME_GRANT, resp) ||
+            if (!QueryAuthPipe(WATCHKEY_CP_CMD_CONSUME_GRANT, resp) ||
                 resp.status != WATCHKEY_CP_STATUS_AUTHORIZED ||
                 _wcsicmp(resp.userSid, m_userSid) != 0)
             {
@@ -536,7 +566,7 @@ namespace
         }
 
     private:
-        ~WatchKeyStage2Credential() { DllRelease(); }
+        ~WatchKeyCredential() { DllRelease(); }
 
         volatile LONG m_refCount;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO m_usageScenario;
@@ -545,12 +575,12 @@ namespace
         wchar_t m_username[128] = {};
     };
 
-    class WatchKeyStage2Provider final
+    class WatchKeyProvider final
         : public ICredentialProvider
         , public ICredentialProviderSetUserArray
     {
     public:
-        WatchKeyStage2Provider()
+        WatchKeyProvider()
             : m_refCount(1)
             , m_usageScenario(CPUS_INVALID)
             , m_userArray(nullptr)
@@ -691,7 +721,7 @@ namespace
             *pbAutoLogonWithDefault = FALSE;
 
             WatchKeyCpResponse resp = {};
-            if (!QueryMockPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) ||
+            if (!QueryAuthPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) ||
                 resp.status != WATCHKEY_CP_STATUS_AUTHORIZED ||
                 resp.userSid[0] == L'\0')
             {
@@ -712,7 +742,7 @@ namespace
             const bool alreadySubmitted = (InterlockedCompareExchange(&m_autoSubmittedThisCycle, 0, 0) != 0);
             const bool allowAuto = (resp.autoSubmit != 0) && !alreadySubmitted;
 
-            m_credential = new (std::nothrow) WatchKeyStage2Credential(
+            m_credential = new (std::nothrow) WatchKeyCredential(
                 m_usageScenario, resp.userSid, resp.username, &m_autoSubmittedThisCycle);
             CpDiagLog(L"GetCredentialCount -> 1 (user=%ls grantId=%llu allowAuto=%d)",
                 resp.username, static_cast<unsigned long long>(resp.grantId), allowAuto ? 1 : 0);
@@ -763,7 +793,7 @@ namespace
         }
 
     private:
-        ~WatchKeyStage2Provider()
+        ~WatchKeyProvider()
         {
             StopGrantWatcher();
             if (m_events != nullptr)
@@ -782,11 +812,44 @@ namespace
 
         static DWORD WINAPI GrantWatcherProc(LPVOID param)
         {
-            auto* self = static_cast<WatchKeyStage2Provider*>(param);
-            while (WaitForSingleObject(self->m_watchStopEvent, 500) == WAIT_TIMEOUT)
+            auto* self = static_cast<WatchKeyProvider*>(param);
+            HANDLE hGrantEvent = OpenEventW(SYNCHRONIZE, FALSE, WATCHKEY_GRANT_EVENT_NAME);
+            bool hasPendingPoll = true;
+
+            for (;;)
             {
+                if (!hasPendingPoll)
+                {
+                    if (hGrantEvent == nullptr)
+                    {
+                        hGrantEvent = OpenEventW(SYNCHRONIZE, FALSE, WATCHKEY_GRANT_EVENT_NAME);
+                    }
+                    if (hGrantEvent != nullptr)
+                    {
+                        HANDLE waits[2] = { self->m_watchStopEvent, hGrantEvent };
+                        DWORD w = WaitForMultipleObjects(2, waits, FALSE, 500);
+                        if (w == WAIT_OBJECT_0)
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        if (WaitForSingleObject(self->m_watchStopEvent, 500) != WAIT_TIMEOUT)
+                        {
+                            break;
+                        }
+                    }
+                }
+                hasPendingPoll = false;
+
+                if (WaitForSingleObject(self->m_watchStopEvent, 0) != WAIT_TIMEOUT)
+                {
+                    break;
+                }
+
                 WatchKeyCpResponse resp = {};
-                if (QueryMockPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) &&
+                if (QueryAuthPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) &&
                     resp.status == WATCHKEY_CP_STATUS_AUTHORIZED &&
                     resp.grantId != 0 &&
                     resp.grantId != self->m_lastSeenGrantId)
@@ -799,11 +862,30 @@ namespace
                     {
                         self->m_events->CredentialsChanged(self->m_adviseContext);
                     }
+                    // Brief sleep to avoid busy-looping while the manual-reset event remains signaled
+                    // until LogonUI consumes the grant.
+                    if (WaitForSingleObject(self->m_watchStopEvent, 200) != WAIT_TIMEOUT)
+                    {
+                        break;
+                    }
                 }
                 else
                 {
                     SecureZeroMemory(&resp, sizeof(resp));
+                    if (hGrantEvent != nullptr && WaitForSingleObject(hGrantEvent, 0) == WAIT_OBJECT_0)
+                    {
+                        // Event signaled for another session or already seen grant; avoid spinning.
+                        if (WaitForSingleObject(self->m_watchStopEvent, 200) != WAIT_TIMEOUT)
+                        {
+                            break;
+                        }
+                    }
                 }
+            }
+
+            if (hGrantEvent != nullptr)
+            {
+                CloseHandle(hGrantEvent);
             }
             return 0;
         }
@@ -879,7 +961,7 @@ namespace
         volatile LONG m_refCount;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO m_usageScenario;
         ICredentialProviderUserArray* m_userArray;
-        WatchKeyStage2Credential* m_credential;
+        WatchKeyCredential* m_credential;
         ICredentialProviderEvents* m_events;
         UINT_PTR m_adviseContext;
         HANDLE m_watchStopEvent;
@@ -921,7 +1003,7 @@ namespace
             *ppv = nullptr;
             if (pUnkOuter != nullptr) return CLASS_E_NOAGGREGATION;
 
-            auto* provider = new (std::nothrow) WatchKeyStage2Provider();
+            auto* provider = new (std::nothrow) WatchKeyProvider();
             if (provider == nullptr) return E_OUTOFMEMORY;
 
             HRESULT hr = provider->QueryInterface(riid, ppv);

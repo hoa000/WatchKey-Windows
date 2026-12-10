@@ -193,7 +193,7 @@
                                 <ui:CardControl.Header>
                                     <StackPanel>
                                         <TextBlock Text="按当前位置校准" FontSize="14" FontWeight="Medium"/>
-                                        <TextBlock x:Name="LblCalibLive" Text="等待检测手表距离..." FontSize="12" Opacity="0.62"/>
+                                        <TextBlock x:Name="LblCalibLive" Text="等待检测手表信号..." FontSize="12" Opacity="0.72" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </ui:CardControl.Header>
                                 <StackPanel Orientation="Horizontal">
@@ -207,41 +207,35 @@
                                 <ui:CardExpander.Header>
                                     <StackPanel>
                                         <TextBlock Text="专业微调（高级）" FontSize="14" FontWeight="Medium"/>
-                                        <TextBlock Text="手动调整信号阈值、等待时间与手表蓝牙地址" FontSize="12" Opacity="0.62"/>
+                                        <TextBlock Text="手动调整信号阈值、防误锁时间与手表蓝牙地址（点击各参数旁 ? 查看说明）" FontSize="12" Opacity="0.62"/>
                                     </StackPanel>
                                 </ui:CardExpander.Header>
                                 <StackPanel Margin="4,8,4,4">
                                     <Grid Margin="0,0,0,12">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="130"/>
+                                            <ColumnDefinition Width="156"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="112"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="解锁信号强度" FontSize="13" VerticalAlignment="Center"/>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="解锁信号强度 (dBm)" FontSize="13" VerticalAlignment="Center"/>
+                                            <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="3" Margin="2,0,0,0" Opacity="0.65" ToolTip="点击查看说明" Tag="NearRssi" Click="FieldHelp_Click"/>
+                                        </StackPanel>
                                         <Slider x:Name="SldNear" Grid.Column="1" Minimum="-85" Maximum="-35" Value="-62"
                                                 IsMoveToPointEnabled="True" VerticalAlignment="Center" Margin="10,0,14,0" ValueChanged="DistanceSlider_Changed"/>
                                         <ui:NumberBox x:Name="NumNear" Grid.Column="2" Minimum="-85" Maximum="-35" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="DistanceNumber_Changed"/>
                                     </Grid>
 
-                                    <Grid Margin="0,0,0,12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="130"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="112"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="提前准备强度" FontSize="13" VerticalAlignment="Center"/>
-                                        <Slider x:Name="SldPre" Grid.Column="1" Minimum="-90" Maximum="-45" Value="-72"
-                                                IsMoveToPointEnabled="True" VerticalAlignment="Center" Margin="10,0,14,0" ValueChanged="DistanceSlider_Changed"/>
-                                        <ui:NumberBox x:Name="NumPre" Grid.Column="2" Minimum="-90" Maximum="-45" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="DistanceNumber_Changed"/>
-                                    </Grid>
-
                                     <Grid Margin="0,0,0,16">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="130"/>
+                                            <ColumnDefinition Width="156"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="112"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="锁屏信号强度" FontSize="13" VerticalAlignment="Center"/>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="锁屏信号强度 (dBm)" FontSize="13" VerticalAlignment="Center"/>
+                                            <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="3" Margin="2,0,0,0" Opacity="0.65" ToolTip="点击查看说明" Tag="FarRssi" Click="FieldHelp_Click"/>
+                                        </StackPanel>
                                         <Slider x:Name="SldFar" Grid.Column="1" Minimum="-98" Maximum="-55" Value="-80"
                                                 IsMoveToPointEnabled="True" VerticalAlignment="Center" Margin="10,0,14,0" ValueChanged="DistanceSlider_Changed"/>
                                         <ui:NumberBox x:Name="NumFar" Grid.Column="2" Minimum="-98" Maximum="-55" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="DistanceNumber_Changed"/>
@@ -254,30 +248,60 @@
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
-                                            <TextBlock Text="手表蓝牙地址" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="手表蓝牙地址" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="BtAddr" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:TextBox x:Name="TxtBtAddr" Margin="0,0,0,10" TextChanged="AdvancedField_Changed"/>
 
-                                            <TextBlock Text="靠近确认次数" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="键鼠空闲防误锁（秒，0=关闭）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="AutoLockIdle" Click="FieldHelp_Click"/>
+                                            </StackPanel>
+                                            <ui:NumberBox x:Name="NumAutoLockIdle" Minimum="0" Maximum="300" SmallChange="5" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
+
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="靠近防抖次数" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="NearSamples" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumNearSamples" Minimum="1" Maximum="6" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
 
-                                            <TextBlock Text="离开确认次数" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="离开防抖次数" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="FarSamples" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumFarSamples" Minimum="1" Maximum="10" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
 
-                                            <TextBlock Text="离开锁屏缓冲（秒）" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="离开锁屏缓冲（秒）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="LockGrace" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumLockGrace" Minimum="0" Maximum="30" MaxDecimalPlaces="0" ValueChanged="AdvancedNum_Changed"/>
                                         </StackPanel>
 
                                         <StackPanel Grid.Column="2">
-                                            <TextBlock Text="信号消失锁屏（秒）" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="信号消失锁屏（秒）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="FarTimeout" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumFarTimeout" Minimum="4" Maximum="60" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
 
-                                            <TextBlock Text="重试等待时间（秒）" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="失败重试间隔（秒）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="RetryCooldown" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumRetryCooldown" Minimum="1" Maximum="20" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
 
-                                            <TextBlock Text="单次授权有效（秒）" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="单次授权有效（秒）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="GrantTtl" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumGrantTtl" Minimum="5" Maximum="60" MaxDecimalPlaces="0" Margin="0,0,0,10" ValueChanged="AdvancedNum_Changed"/>
 
-                                            <TextBlock Text="响应超时上限（毫秒）" FontSize="12" Opacity="0.7" Margin="0,0,0,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                                <TextBlock Text="无感响应上限（毫秒）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="MaxRtt" Click="FieldHelp_Click"/>
+                                            </StackPanel>
                                             <ui:NumberBox x:Name="NumMaxRtt" Minimum="800" Maximum="15000" SmallChange="200" MaxDecimalPlaces="0" ValueChanged="AdvancedNum_Changed"/>
                                         </StackPanel>
                                     </Grid>

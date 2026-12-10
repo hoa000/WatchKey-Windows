@@ -69,9 +69,8 @@ void PrintUsage() {
                << L"  enroll      --addr <MAC> --id-pub <path> --out-vault-pub <path>\n"
                << L"  seal        --username <user> [--domain <dom>] [--sid <S-1-...>]\n"
                << L"              --id-pub <path> --vault-pub <path> --vault <path>\n"
-               << L"              [--test-password <pw>]\n"
                << L"  unwrap-test --addr <MAC> --id-pub <path> --vault <path>\n"
-               << L"              [--expect-password <pw>] [--max-rtt-ms <ms>]\n";
+               << L"              [--max-rtt-ms <ms>]\n";
 }
 
 } // namespace
@@ -85,17 +84,19 @@ int wmain(int argc, wchar_t* argv[]) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     std::wstring cmd = argv[1];
-    std::wstring btAddrStr = L"04:24:05:2A:E6:AC";
+    std::wstring btAddrStr;
     std::wstring idPubPath = WATCHKEY_ID_PUB_PATH;
     std::wstring vaultPubPath = WATCHKEY_VAULT_PUB_PATH;
     std::wstring vaultPath = WATCHKEY_VAULT_PATH;
     std::wstring username;
     std::wstring domain;
     std::wstring userSid;
+#ifdef WATCHKEY_DEV_CLI
     std::wstring testPassword;
     std::wstring expectPassword;
     bool hasTestPassword = false;
     bool hasExpectPassword = false;
+#endif
     int64_t maxRttMs = 2000;
 
     for (int i = 2; i < argc; ++i) {
@@ -111,13 +112,18 @@ int wmain(int argc, wchar_t* argv[]) {
         else if (a == L"--username") username = nextArg();
         else if (a == L"--domain") domain = nextArg();
         else if (a == L"--sid") userSid = nextArg();
+#ifdef WATCHKEY_DEV_CLI
         else if (a == L"--test-password") { testPassword = nextArg(); hasTestPassword = true; }
         else if (a == L"--expect-password") { expectPassword = nextArg(); hasExpectPassword = true; }
+#endif
         else if (a == L"--max-rtt-ms") maxRttMs = std::stoll(nextArg());
     }
 
     try {
         if (cmd == L"enroll") {
+            if (btAddrStr.empty()) {
+                throw std::runtime_error("--addr is required");
+            }
             auto idPub = watchkey::crypto::ReadFileBytes(idPubPath);
             std::string fp = watchkey::crypto::CalculateFingerprint(idPub);
             std::printf("[INFO] Identity fingerprint: %s\n", fp.c_str());
@@ -146,7 +152,11 @@ int wmain(int argc, wchar_t* argv[]) {
                 if (domain.empty()) domain = resolvedDom;
             }
 
+#ifdef WATCHKEY_DEV_CLI
             std::wstring pw = hasTestPassword ? testPassword : ReadPasswordNoEcho();
+#else
+            std::wstring pw = ReadPasswordNoEcho();
+#endif
 
             WatchKeyCredentialPayload cred{};
             cred.version = 1;
@@ -156,7 +166,9 @@ int wmain(int argc, wchar_t* argv[]) {
             wcsncpy_s(cred.password, pw.c_str(), _TRUNCATE);
 
             if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
+#ifdef WATCHKEY_DEV_CLI
             if (!testPassword.empty()) SecureZeroMemory(testPassword.data(), testPassword.size() * sizeof(wchar_t));
+#endif
 
             auto idPub = watchkey::crypto::ReadFileBytes(idPubPath);
             auto vaultPub = watchkey::crypto::ReadFileBytes(vaultPubPath);
@@ -170,6 +182,9 @@ int wmain(int argc, wchar_t* argv[]) {
         }
 
         if (cmd == L"unwrap-test") {
+            if (btAddrStr.empty()) {
+                throw std::runtime_error("--addr is required");
+            }
             auto idPub = watchkey::crypto::ReadFileBytes(idPubPath);
             uint64_t btAddr = watchkey::vault::ParseBtAddr(btAddrStr);
             watchkey::rfcomm::RfcommClient client(btAddr);
@@ -177,7 +192,11 @@ int wmain(int argc, wchar_t* argv[]) {
             watchkey::vault::UnwrapResult res;
             watchkey::vault::UnwrapCredentialWithWatch(client, idPub, vaultPath, maxRttMs, res);
 
+#ifdef WATCHKEY_DEV_CLI
             bool matched = !hasExpectPassword || (expectPassword == res.cred.password);
+#else
+            bool matched = true;
+#endif
             size_t pwLen = wcslen(res.cred.password);
 
             std::wcout << L"[OK] Unwrap succeeded! user=" << res.cred.domain << L"\\" << res.cred.username
@@ -187,7 +206,9 @@ int wmain(int argc, wchar_t* argv[]) {
                        << L" connect_ms=" << res.connectMs
                        << L" rtt_ms=" << res.rttMs << L"\n";
 
+#ifdef WATCHKEY_DEV_CLI
             if (!expectPassword.empty()) SecureZeroMemory(expectPassword.data(), expectPassword.size() * sizeof(wchar_t));
+#endif
             return matched ? 0 : 1;
         }
 

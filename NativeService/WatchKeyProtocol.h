@@ -20,6 +20,7 @@ static const GUID CLSID_WatchKeyZeroProvider =
 
 #define WATCHKEY_CP_PIPE_NAME    L"\\\\.\\pipe\\WatchKeyCpAuth"
 #define WATCHKEY_CP_PIPE_SDDL    L"D:(A;;GA;;;SY)"
+#define WATCHKEY_GRANT_EVENT_NAME L"Global\\WatchKeyGrantReady"
 
 #define WATCHKEY_SERVICE_NAME    L"WatchKeyService"
 #define WATCHKEY_DATA_DIR        L"C:\\ProgramData\\WatchKey"
@@ -27,6 +28,7 @@ static const GUID CLSID_WatchKeyZeroProvider =
 #define WATCHKEY_VAULT_PATH      L"C:\\ProgramData\\WatchKey\\vault.bin"
 #define WATCHKEY_ID_PUB_PATH     L"C:\\ProgramData\\WatchKey\\watchkey_public_key.der"
 #define WATCHKEY_VAULT_PUB_PATH  L"C:\\ProgramData\\WatchKey\\watchkey_vault_pubkey.der"
+#define WATCHKEY_PC_KEY_PATH     L"C:\\ProgramData\\WatchKey\\pc_identity_key.bin"
 #define WATCHKEY_SERVICE_LOG     L"C:\\ProgramData\\WatchKey\\watchkey-service.log"
 #define WATCHKEY_STATUS_PATH     L"C:\\ProgramData\\WatchKey\\status.json"
 
@@ -98,3 +100,5 @@ constexpr GUID kWatchKeyRfcommServiceGuid{
 constexpr uint8_t kWatchKeyOpAuth     = 0x00;
 constexpr uint8_t kWatchKeyOpUnwrap   = 0x01;
 constexpr uint8_t kWatchKeyOpVaultPub = 0x02;
+
+constexpr uint8_t kWatchKeyUnwrapFlagUserConfirmed = 0x01;

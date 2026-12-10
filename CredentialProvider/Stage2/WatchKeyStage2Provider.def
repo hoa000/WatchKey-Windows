@@ -1,4 +1,0 @@
-LIBRARY WatchKeyStage2Provider
-EXPORTS
-    DllCanUnloadNow   PRIVATE
-    DllGetClassObject PRIVATE

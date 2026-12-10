@@ -22,6 +22,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
@@ -43,6 +44,8 @@ class WatchKeyService : Service() {
     private var advertiseCallback: AdvertiseCallback? = null
     private var isAdvertising = false
     private var isStarting = false
+    private var isServiceActive = false
+    private var isPausedForOffWrist = false
 
     private var rfcommServer: WatchKeyRfcommServer? = null
 
@@ -64,9 +67,20 @@ class WatchKeyService : Service() {
                     Log.i("WatchKeyGate", "收到 $action，重新注册 LLOB 传感器以刷新在腕状态")
                     refreshOffBodySensor()
                 }
-                if (isAdvertising && isSigningAllowed()) {
-                    Log.i("WatchKeyGate", "收到 $action，确保 RFCOMM 监听就绪")
+                if (isServiceActive && isSigningAllowed()) {
+                    Log.i("WatchKeyGate", "收到 $action，确保广播与 RFCOMM 监听就绪")
+                    resumeAdvertisingIfNeeded()
                     startRfcommServer()
+                }
+            } else if (action == Intent.ACTION_POWER_CONNECTED || action == Intent.ACTION_POWER_DISCONNECTED) {
+                if (isServiceActive && !isOnWrist) {
+                    if (isCharging()) {
+                        Log.i("WatchKeyGate", "离腕接入充电，保持 BLE 广播")
+                        resumeAdvertisingIfNeeded()
+                    } else {
+                        Log.i("WatchKeyGate", "离腕且未充电，暂停 BLE 广播省电")
+                        pauseAdvertisingForOffWrist()
+                    }
                 }
             }
         }
@@ -92,11 +106,18 @@ class WatchKeyService : Service() {
             }
 
             if (!onBodyNow) {
-                if (isAdvertising) {
-                    publishState(true, "手表已离腕\n已暂停解锁授权")
-                    updateNotification("手表已离腕，已暂停解锁授权")
+                if (isServiceActive) {
+                    if (!isCharging()) {
+                        pauseAdvertisingForOffWrist()
+                        publishState(true, "手表已离腕\n已暂停广播省电")
+                        updateNotification("手表已离腕，已暂停广播省电")
+                    } else {
+                        publishState(true, "手表离腕充电中\n已暂停解锁授权")
+                        updateNotification("手表离腕充电中，已暂停解锁授权")
+                    }
                 }
-            } else if (changed && isAdvertising) {
+            } else if (changed && isServiceActive) {
+                resumeAdvertisingIfNeeded()
                 if (isSigningAllowed()) {
                     publishState(true, "手表已佩戴\nRFCOMM 极速就绪")
                     updateNotification("手表已佩戴，RFCOMM 极速就绪")
@@ -239,6 +260,8 @@ class WatchKeyService : Service() {
                 override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                     isAdvertising = true
                     isStarting = false
+                    isServiceActive = true
+                    isPausedForOffWrist = false
 
                     publishState(true, "广播运行中\nRFCOMM 极速就绪")
                     updateNotification("正在广播（RFCOMM 极速就绪）…")
@@ -296,9 +319,41 @@ class WatchKeyService : Service() {
         advertiseCallback = null
         isAdvertising = false
         isStarting = false
+        isServiceActive = false
+        isPausedForOffWrist = false
 
         stopRfcommServer()
         stopPresenceGating()
+    }
+
+    private fun isCharging(): Boolean {
+        return try {
+            val batteryStatus = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = batteryStatus?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            plugged != 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun pauseAdvertisingForOffWrist() {
+        val currentAdvertiser = advertiser
+        val currentCallback = advertiseCallback
+        if (currentAdvertiser != null && currentCallback != null) {
+            try {
+                currentAdvertiser.stopAdvertising(currentCallback)
+            } catch (_: Exception) {
+            }
+        }
+        advertiseCallback = null
+        isAdvertising = false
+        isPausedForOffWrist = true
+    }
+
+    private fun resumeAdvertisingIfNeeded() {
+        if (!isServiceActive || isAdvertising || isStarting) return
+        isPausedForOffWrist = false
+        startAdvertisingInternal()
     }
 
     private fun startRfcommServer() {
@@ -348,11 +403,13 @@ class WatchKeyService : Service() {
                 val filter = IntentFilter().apply {
                     addAction(Intent.ACTION_USER_PRESENT)
                     addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
                 }
                 registerReceiver(unlockReceiver, filter)
                 unlockReceiverRegistered = true
             } catch (e: Exception) {
-                Log.w("WatchKeyGate", "注册亮屏/解锁广播监听失败：${e.message}")
+                Log.w("WatchKeyGate", "注册亮屏/解锁/充电广播监听失败：${e.message}")
             }
         }
     }

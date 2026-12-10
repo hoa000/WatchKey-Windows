@@ -6,13 +6,14 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace WatchKeyManager;
 
 public sealed class WatchKeyConfig
 {
-    public string WatchBtAddr { get; set; } = "04:24:05:2A:E6:AC";
+    public string WatchBtAddr { get; set; } = "";
     public int NearRssi { get; set; } = -62;
     public int PreconnectRssi { get; set; } = -72;
     public int FarRssi { get; set; } = -80;
@@ -20,6 +21,7 @@ public sealed class WatchKeyConfig
     public int FarSamples { get; set; } = 4;
     public int FarTimeoutSec { get; set; } = 10;
     public int LockGraceSec { get; set; } = 3;
+    public int AutoLockIdleSec { get; set; } = 15;
     public int PostLockCooldownSec { get; set; } = 5;
     public int RetryCooldownSec { get; set; } = 3;
     public int GrantTtlSec { get; set; } = 15;
@@ -48,6 +50,7 @@ public sealed class WatchKeyLiveStatus
 public static class WatchKeyBackend
 {
     public const string ServiceName = "WatchKeyService";
+    public const string AutoStartTaskName = "WatchKeyManagerTray";
     public const string InstallDir = @"C:\Program Files\WatchKey";
     public const string DataDir = @"C:\ProgramData\WatchKey";
     public const string ConfigPath = @"C:\ProgramData\WatchKey\config.ini";
@@ -59,19 +62,81 @@ public static class WatchKeyBackend
     public const string CpLogPath = @"C:\ProgramData\WatchKey\watchkey-cp.log";
     public const string ProviderClsid = "{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}";
 
+    private static readonly Regex BtAddrRegex = new(@"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$|^[0-9A-Fa-f]{12}$", RegexOptions.Compiled);
+    private static readonly Regex UsernameRegex = new(@"^[^\r\n\t""<>|*?\\/]{1,120}$", RegexOptions.Compiled);
+
+    private static readonly object TrayIconLock = new();
+    private static readonly Dictionary<(bool Light, bool Connected), Icon> TrayIconCache = new();
+
+    #region Native Win32 Interop (SCM / GDI / DWM)
+
+    private const uint SC_MANAGER_CONNECT = 0x0001;
+    private const uint SERVICE_QUERY_STATUS = 0x0004;
+    private const uint SERVICE_START = 0x0010;
+    private const uint SERVICE_STOP = 0x0020;
+    private const uint SERVICE_PAUSE_CONTINUE = 0x0040;
+    private const uint SERVICE_CONTROL_STOP = 0x00000001;
+    private const uint SERVICE_CONTROL_PARAMCHANGE = 0x00000006;
+
+    private const uint SERVICE_STOPPED = 0x00000001;
+    private const uint SERVICE_START_PENDING = 0x00000002;
+    private const uint SERVICE_STOP_PENDING = 0x00000003;
+    private const uint SERVICE_RUNNING = 0x00000004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool StartServiceW(IntPtr hService, uint dwNumServiceArgs, IntPtr lpServiceArgVectors);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    #endregion
+
+    public static bool IsValidBtAddr(string? addr) =>
+        !string.IsNullOrWhiteSpace(addr) && BtAddrRegex.IsMatch(addr.Trim());
+
+    public static bool IsValidUsername(string? user) =>
+        !string.IsNullOrWhiteSpace(user) && UsernameRegex.IsMatch(user.Trim());
 
     public static void ApplyWin11Styling(IntPtr hwnd, bool darkMode)
     {
         try
         {
             int dark = darkMode ? 1 : 0;
-            DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-            int corner = 2; // DWMWCP_ROUND
-            DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int)); // DWMWA_WINDOW_CORNER_PREFERENCE
-            int backdrop = 2; // DWMSBT_MAINWINDOW (Mica)
-            DwmSetWindowAttribute(hwnd, 38, ref backdrop, sizeof(int)); // DWMWA_SYSTEMBACKDROP_TYPE
+            DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
+            int corner = 2;
+            DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int));
+            int backdrop = 2;
+            DwmSetWindowAttribute(hwnd, 38, ref backdrop, sizeof(int));
         }
         catch { }
     }
@@ -106,6 +171,7 @@ public static class WatchKeyBackend
         var cfg = new WatchKeyConfig();
         if (!File.Exists(ConfigPath)) return cfg;
 
+        // StreamReader with detectEncodingFromByteOrderMarks handles both UTF-16LE (BOM) and legacy ASCII/UTF-8.
         foreach (var rawLine in File.ReadAllLines(ConfigPath))
         {
             var line = rawLine.Trim();
@@ -126,6 +192,7 @@ public static class WatchKeyBackend
                 case "far_samples": if (int.TryParse(v, out int fs)) cfg.FarSamples = fs; break;
                 case "far_timeout_sec": if (int.TryParse(v, out int ft)) cfg.FarTimeoutSec = ft; break;
                 case "lock_grace_sec": if (int.TryParse(v, out int lg)) cfg.LockGraceSec = lg; break;
+                case "auto_lock_idle_sec": if (int.TryParse(v, out int ali)) cfg.AutoLockIdleSec = ali; break;
                 case "post_lock_cooldown_sec": if (int.TryParse(v, out int plc)) cfg.PostLockCooldownSec = plc; break;
                 case "retry_cooldown_sec": if (int.TryParse(v, out int rc)) cfg.RetryCooldownSec = rc; break;
                 case "grant_ttl_sec": if (int.TryParse(v, out int gt)) cfg.GrantTtlSec = gt; break;
@@ -146,12 +213,13 @@ public static class WatchKeyBackend
         sb.AppendLine("[WatchKey]");
         sb.AppendLine($"watch_bt_addr={cfg.WatchBtAddr.Trim()}");
         sb.AppendLine($"near_rssi={cfg.NearRssi}");
-        sb.AppendLine($"preconnect_rssi={cfg.PreconnectRssi}");
+        sb.AppendLine($"preconnect_rssi={cfg.NearRssi - 10}");
         sb.AppendLine($"far_rssi={cfg.FarRssi}");
         sb.AppendLine($"near_samples={cfg.NearSamples}");
         sb.AppendLine($"far_samples={cfg.FarSamples}");
         sb.AppendLine($"far_timeout_sec={cfg.FarTimeoutSec}");
         sb.AppendLine($"lock_grace_sec={cfg.LockGraceSec}");
+        sb.AppendLine($"auto_lock_idle_sec={cfg.AutoLockIdleSec}");
         sb.AppendLine($"post_lock_cooldown_sec={cfg.PostLockCooldownSec}");
         sb.AppendLine($"retry_cooldown_sec={cfg.RetryCooldownSec}");
         sb.AppendLine($"grant_ttl_sec={cfg.GrantTtlSec}");
@@ -160,7 +228,8 @@ public static class WatchKeyBackend
         sb.AppendLine($"auto_submit={(cfg.AutoSubmit ? 1 : 0)}");
         sb.AppendLine($"id_pub_path={cfg.IdPubPath}");
         sb.AppendLine($"vault_path={cfg.VaultPath}");
-        File.WriteAllText(ConfigPath, sb.ToString(), Encoding.ASCII);
+        // Win32 GetPrivateProfileStringW requires UTF-16LE with BOM for non-ASCII path safety.
+        File.WriteAllText(ConfigPath, sb.ToString(), Encoding.Unicode);
     }
 
     public static WatchKeyLiveStatus? ReadLiveStatus()
@@ -179,26 +248,122 @@ public static class WatchKeyBackend
 
     public static (bool Exists, string Status) GetServiceState()
     {
-        var (rc, stdout, _) = RunProcess("sc.exe", $"query {ServiceName}");
-        if (rc != 0) return (false, "未安装");
-        if (stdout.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)) return (true, "运行中");
-        if (stdout.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return (true, "已停止");
-        if (stdout.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase)) return (true, "启动中");
-        if (stdout.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase)) return (true, "停止中");
-        return (true, "未知");
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == IntPtr.Zero) return (false, "未安装");
+        try
+        {
+            IntPtr svc = OpenServiceW(scm, ServiceName, SERVICE_QUERY_STATUS);
+            if (svc == IntPtr.Zero) return (false, "未安装");
+            try
+            {
+                if (!QueryServiceStatus(svc, out var st)) return (true, "未知");
+                return st.dwCurrentState switch
+                {
+                    SERVICE_RUNNING => (true, "运行中"),
+                    SERVICE_STOPPED => (true, "已停止"),
+                    SERVICE_START_PENDING => (true, "启动中"),
+                    SERVICE_STOP_PENDING => (true, "停止中"),
+                    _ => (true, "未知")
+                };
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
+    public static bool NotifyServiceConfigReload()
+    {
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == IntPtr.Zero) return false;
+        try
+        {
+            IntPtr svc = OpenServiceW(scm, ServiceName, SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE);
+            if (svc == IntPtr.Zero) return false;
+            try
+            {
+                if (!QueryServiceStatus(svc, out var st) || st.dwCurrentState != SERVICE_RUNNING)
+                    return false;
+                return ControlService(svc, SERVICE_CONTROL_PARAMCHANGE, out _);
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
+    private static bool WaitForServiceState(IntPtr svc, uint desiredState, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (QueryServiceStatus(svc, out var st) && st.dwCurrentState == desiredState)
+                return true;
+            Thread.Sleep(150);
+        }
+        return QueryServiceStatus(svc, out var finalSt) && finalSt.dwCurrentState == desiredState;
     }
 
     public static (int ExitCode, string Output) ControlService(string action)
     {
-        if (action == "restart")
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == IntPtr.Zero)
+            return (Marshal.GetLastWin32Error(), "无法连接服务管理器");
+        try
         {
-            RunProcess("sc.exe", $"stop {ServiceName}");
-            Thread.Sleep(700);
-            var (rc, o, e) = RunProcess("sc.exe", $"start {ServiceName}");
-            return (rc, string.IsNullOrWhiteSpace(e) ? o : $"{o}\n{e}");
+            IntPtr svc = OpenServiceW(scm, ServiceName, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+            if (svc == IntPtr.Zero)
+                return (Marshal.GetLastWin32Error(), "未找到 WatchKeyService 服务");
+            try
+            {
+                if (action == "stop" || action == "restart")
+                {
+                    if (QueryServiceStatus(svc, out var st) && st.dwCurrentState != SERVICE_STOPPED)
+                    {
+                        ControlService(svc, SERVICE_CONTROL_STOP, out _);
+                        if (!WaitForServiceState(svc, SERVICE_STOPPED, 6000))
+                            return (-1, "停止服务超时");
+                    }
+                    if (action == "stop")
+                        return (0, "已停止");
+                }
+
+                if (action == "start" || action == "restart")
+                {
+                    if (QueryServiceStatus(svc, out var st) && st.dwCurrentState == SERVICE_RUNNING)
+                        return (0, "运行中");
+                    if (!StartServiceW(svc, 0, IntPtr.Zero))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 1056) // ERROR_SERVICE_ALREADY_RUNNING
+                            return (err, $"启动服务失败 (err={err})");
+                    }
+                    return WaitForServiceState(svc, SERVICE_RUNNING, 6000)
+                        ? (0, "已启动")
+                        : (-1, "启动服务超时");
+                }
+
+                return (-1, $"不支持的操作: {action}");
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
         }
-        var res = RunProcess("sc.exe", $"{action} {ServiceName}");
-        return (res.ExitCode, string.IsNullOrWhiteSpace(res.StdErr) ? res.StdOut : $"{res.StdOut}\n{res.StdErr}");
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
     }
 
     public static bool IsCredentialProviderRegistered()
@@ -246,32 +411,89 @@ public static class WatchKeyBackend
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            return key?.GetValue("WatchKeyManager") is string s && !string.IsNullOrWhiteSpace(s);
+            var (rc, _, _) = RunProcess("schtasks.exe", new[] { "/Query", "/TN", AutoStartTaskName }, timeoutMs: 5000);
+            return rc == 0;
         }
         catch { return false; }
     }
 
     public static void SetAutoStart(bool enable)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        if (enable)
+        // Always clean up legacy HKCU Run entry (blocked silently by Windows UAC for requireAdministrator apps)
+        try
         {
-            string exe = Environment.ProcessPath ?? Path.Combine(InstallDir, "WatchKeyManager.exe");
-            key.SetValue("WatchKeyManager", $"\"{exe}\" --minimized");
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+            key?.DeleteValue("WatchKeyManager", false);
         }
-        else
+        catch { }
+
+        if (!enable)
         {
-            key.DeleteValue("WatchKeyManager", false);
+            RunProcess("schtasks.exe", new[] { "/Delete", "/F", "/TN", AutoStartTaskName }, timeoutMs: 5000);
+            return;
+        }
+
+        string exe = Environment.ProcessPath ?? Path.Combine(InstallDir, "WatchKeyManager.exe");
+        string escapedExe = System.Security.SecurityElement.Escape(exe) ?? exe;
+        string userId = System.Security.SecurityElement.Escape($@"{Environment.UserDomainName}\{Environment.UserName}") ?? Environment.UserName;
+
+        string xml = $"""
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{userId}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{userId}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escapedExe}</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+""";
+
+        string tmpXml = Path.Combine(Path.GetTempPath(), $"watchkey_autostart_{Environment.ProcessId}.xml");
+        try
+        {
+            File.WriteAllText(tmpXml, xml, Encoding.Unicode);
+            var (rc, _, stderr) = RunProcess("schtasks.exe", new[] { "/Create", "/F", "/TN", AutoStartTaskName, "/XML", tmpXml }, timeoutMs: 8000);
+            if (rc != 0)
+            {
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? $"创建开机自启计划任务失败 (rc={rc})" : stderr);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tmpXml)) File.Delete(tmpXml); } catch { }
         }
     }
 
-    public static (int ExitCode, string StdOut, string StdErr) RunVaultCli(string arguments, string? stdinLine = null)
+    public static (int ExitCode, string StdOut, string StdErr) RunVaultCli(
+        IEnumerable<string> arguments, char[]? stdinSecret = null)
     {
         string cli = ResolveToolPath("WatchKeyVaultCli.exe");
         if (!File.Exists(cli))
             return (-1, "", $"未找到 WatchKeyVaultCli.exe: {cli}");
-        return RunProcess(cli, arguments, stdinLine, 25000);
+        return RunProcess(cli, arguments, stdinSecret, 25000);
     }
 
     public static string ReadLogTail(string path, int maxLines = 120)
@@ -279,8 +501,19 @@ public static class WatchKeyBackend
         try
         {
             if (!File.Exists(path)) return "(日志文件尚不存在)";
+            const int tailBytes = 16 * 1024;
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs, Encoding.UTF8);
+            bool truncated = fs.Length > tailBytes;
+            if (truncated)
+            {
+                fs.Seek(-tailBytes, SeekOrigin.End);
+            }
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            if (truncated)
+            {
+                // Discard first partial line after seeking into middle of file.
+                sr.ReadLine();
+            }
             var lines = new List<string>();
             while (!sr.EndOfStream)
             {
@@ -298,33 +531,49 @@ public static class WatchKeyBackend
     }
 
     public static (int ExitCode, string StdOut, string StdErr) RunProcess(
-        string fileName, string arguments, string? stdinLine = null, int timeoutMs = 15000)
+        string fileName, IEnumerable<string> arguments, char[]? stdinSecret = null, int timeoutMs = 15000)
     {
         using var p = new Process();
-        p.StartInfo = new ProcessStartInfo
+        var psi = new ProcessStartInfo
         {
             FileName = fileName,
-            Arguments = arguments,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            RedirectStandardInput = stdinLine != null,
+            RedirectStandardInput = stdinSecret != null,
         };
-        p.Start();
-        if (stdinLine != null)
+        foreach (var arg in arguments)
         {
-            p.StandardInput.WriteLine(stdinLine);
-            p.StandardInput.Flush();
-            p.StandardInput.Close();
+            psi.ArgumentList.Add(arg);
         }
-        string stdout = p.StandardOutput.ReadToEnd();
-        string stderr = p.StandardError.ReadToEnd();
+        p.StartInfo = psi;
+        p.Start();
+
+        if (stdinSecret != null)
+        {
+            try
+            {
+                p.StandardInput.Write(stdinSecret);
+                p.StandardInput.WriteLine();
+                p.StandardInput.Flush();
+                p.StandardInput.Close();
+            }
+            finally
+            {
+                Array.Clear(stdinSecret, 0, stdinSecret.Length);
+            }
+        }
+
+        var stdoutTask = p.StandardOutput.ReadToEndAsync();
+        var stderrTask = p.StandardError.ReadToEndAsync();
         if (!p.WaitForExit(timeoutMs))
         {
             try { p.Kill(true); } catch { }
-            return (-2, stdout, "执行超时");
+            return (-2, "", "执行超时");
         }
+        string stdout = stdoutTask.GetAwaiter().GetResult();
+        string stderr = stderrTask.GetAwaiter().GetResult();
         return (p.ExitCode, stdout.Trim(), stderr.Trim());
     }
 
@@ -342,9 +591,36 @@ public static class WatchKeyBackend
         return true;
     }
 
-    public static Icon CreateWatchTrayIcon(bool connected)
+    public static Icon GetCachedWatchTrayIcon(bool connected)
     {
         bool lightTaskbar = IsSystemTaskbarLight();
+        var key = (lightTaskbar, connected);
+        lock (TrayIconLock)
+        {
+            if (TrayIconCache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+            var icon = BuildWatchTrayIcon(lightTaskbar, connected);
+            TrayIconCache[key] = icon;
+            return icon;
+        }
+    }
+
+    public static void DisposeCachedTrayIcons()
+    {
+        lock (TrayIconLock)
+        {
+            foreach (var icon in TrayIconCache.Values)
+            {
+                try { icon.Dispose(); } catch { }
+            }
+            TrayIconCache.Clear();
+        }
+    }
+
+    private static Icon BuildWatchTrayIcon(bool lightTaskbar, bool connected)
+    {
         var strokeColor = lightTaskbar
             ? (connected ? Color.FromArgb(255, 20, 20, 24) : Color.FromArgb(150, 20, 20, 24))
             : (connected ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(155, 255, 255, 255));
@@ -369,8 +645,6 @@ public static class WatchKeyBackend
                 LineJoin = LineJoin.Round
             };
 
-            // Full-bleed bold single-line watch icon (crisp at 16x16 / 20x20 taskbar)
-            // Top & bottom strap caps
             g.DrawLine(pen, 11.5f, 2.0f, 20.5f, 2.0f);
             g.DrawLine(pen, 11.5f, 2.5f, 11.5f, 6.2f);
             g.DrawLine(pen, 20.5f, 2.5f, 20.5f, 6.2f);
@@ -379,18 +653,24 @@ public static class WatchKeyBackend
             g.DrawLine(pen, 11.5f, 25.8f, 11.5f, 29.5f);
             g.DrawLine(pen, 20.5f, 25.8f, 20.5f, 29.5f);
 
-            // Large round watch dial (20x20 centered)
             g.DrawEllipse(pen, 6.0f, 6.0f, 20.0f, 20.0f);
 
-            // Clean unlocked padlock silhouette in center
             g.DrawArc(thinPen, 13.0f, 10.6f, 6.0f, 5.2f, 180, 155);
             g.DrawRectangle(thinPen, 12.0f, 15.5f, 8.0f, 5.8f);
 
-            // Bold left & right wireless arcs near edges
             g.DrawArc(thinPen, 1.2f, 7.5f, 12.0f, 17.0f, 142, 76);
             g.DrawArc(thinPen, 18.8f, 7.5f, 12.0f, 17.0f, -38, 76);
         }
+
         IntPtr hIcon = bmp.GetHicon();
-        return Icon.FromHandle(hIcon);
+        try
+        {
+            using var temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
     }
 }

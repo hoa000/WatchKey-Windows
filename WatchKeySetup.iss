@@ -33,6 +33,9 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
 Name: "autostart"; Description: "开机自动显示托盘图标"; GroupDescription: "附加任务："
 
+[Dirs]
+Name: "{commonappdata}\WatchKey"; Permissions: admins-full system-full
+
 [Files]
 Source: "WatchKeyManager\publish\WatchKeyManager.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NativeService\build-x64\WatchKeyService.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -45,21 +48,20 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WatchKeyManager"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
-
 [Run]
 ; Harden C:\ProgramData\WatchKey ACL and install/start WatchKeyService silently during installation
 Filename: "icacls.exe"; Parameters: """{commonappdata}\WatchKey"" /inheritance:r /grant:r ""SYSTEM:(OI)(CI)F"" ""Administrators:(OI)(CI)F"""; Flags: runhidden waituntilterminated
-Filename: "sc.exe"; Parameters: "create WatchKeyService binPath= ""\""{app}\WatchKeyService.exe\"""" start= auto obj= LocalSystem DisplayName= ""WatchKey Native Bluetooth Auth Service"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "create WatchKeyService binPath= ""\""{app}\WatchKeyService.exe\"""" start= auto depend= bthserv obj= LocalSystem DisplayName= ""WatchKey Native Bluetooth Auth Service"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "failure WatchKeyService reset= 86400 actions= restart/3000/restart/5000/restart/10000"; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start WatchKeyService"; Flags: runhidden waituntilterminated
+; Register elevated logon scheduled task for tray icon (bypasses UAC silent block on HKCU\Run)
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'WatchKeyManager' -ErrorAction SilentlyContinue; $act = New-ScheduledTaskAction -Execute '{app}\{#MyAppExeName}' -Argument '--minimized'; $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName 'WatchKeyManagerTray' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null"""; Flags: runhidden waituntilterminated; Tasks: autostart
 ; Launch WatchKey control panel on finish
 Filename: "{app}\{#MyAppExeName}"; Description: "立即打开 WatchKey"; Flags: nowait postinstall skipifsilent runascurrentuser
 
 [UninstallRun]
 ; Safely unregister WatchKey Credential Provider (never touches built-in Windows providers) and remove service
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Classes\CLSID\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveWatchKeyCP"
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Unregister-ScheduledTask -TaskName 'WatchKeyManagerTray' -Confirm:$false -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'WatchKeyManager' -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Classes\CLSID\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveWatchKeyCP"
 Filename: "taskkill.exe"; Parameters: "/F /IM WatchKeyManager.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillWatchKeyMgr"
 Filename: "sc.exe"; Parameters: "stop WatchKeyService"; Flags: runhidden waituntilterminated; RunOnceId: "StopWatchKeySvc"
 Filename: "sc.exe"; Parameters: "delete WatchKeyService"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWatchKeySvc"
