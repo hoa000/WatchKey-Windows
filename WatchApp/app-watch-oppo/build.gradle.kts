@@ -44,10 +44,7 @@ android {
             if (!sf.isNullOrBlank()) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**")
-            }
+            isMinifyEnabled = false
         }
     }
 
