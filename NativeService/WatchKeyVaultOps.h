@@ -2,8 +2,9 @@
 
 #include "WatchKeyProtocol.h"
 #include "WatchKeyCrypto.h"
-#include "WatchKeyRfcommClient.h"
+#include "WatchKeyTransport.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -16,8 +17,10 @@ inline constexpr char kVaultUnwrapSignDomain[] = "WatchKey vault unwrap v1";  //
 inline constexpr char kPcUnwrapSignDomain[]    = "WatchKey pc unwrap v1";     // + '\0'
 inline constexpr char kRewrapInfo[]            = "WatchKey vault rewrap v1";  // no '\0'
 inline constexpr char kCredentialAadPrefixV2[] = "WatchKey vault secret v2";  // + '\0'
+inline constexpr char kCredentialAadPrefixV4[] = "WatchKey vault secret v4";  // + '\0'
 
 inline constexpr int64_t kConfirmedMaxRttMs = 15000;
+inline constexpr int64_t kBiometricMaxRttMs = 20000;
 
 inline uint64_t ParseBtAddr(const std::wstring& s) {
     uint64_t val = 0;
@@ -51,8 +54,26 @@ inline std::vector<uint8_t> BuildCredentialAadV2(
     return aad;
 }
 
+inline std::vector<uint8_t> BuildCredentialAadV4(
+    const std::string& machineGuid,
+    const std::string& userSid)
+{
+    std::vector<uint8_t> aad;
+    aad.insert(aad.end(), kCredentialAadPrefixV4, kCredentialAadPrefixV4 + sizeof(kCredentialAadPrefixV4));
+    aad.insert(aad.end(), machineGuid.begin(), machineGuid.end());
+    aad.push_back('|');
+    aad.insert(aad.end(), userSid.begin(), userSid.end());
+    return aad;
+}
+
+struct DeviceKeyMaterial {
+    std::string deviceId;
+    std::string identityFingerprint;
+    std::vector<uint8_t> vaultPubDer;
+};
+
 inline std::vector<uint8_t> EnrollVaultPubKey(
-    watchkey::rfcomm::RfcommClient& client,
+    watchkey::transport::ITransport& transport,
     const std::vector<uint8_t>& identityPubDer,
     int64_t maxRttMs,
     int64_t& outRttMs,
@@ -68,7 +89,7 @@ inline std::vector<uint8_t> EnrollVaultPubKey(
     reqPayload.insert(reqPayload.end(), nonce.begin(), nonce.end());
     reqPayload.insert(reqPayload.end(), pcPub.begin(), pcPub.end());
 
-    auto ex = client.Exchange(kWatchKeyOpVaultPub, reqPayload, maxRttMs);
+    auto ex = transport.Exchange(kWatchKeyOpVaultPub, reqPayload, maxRttMs);
     if (!ex.ok) {
         throw std::runtime_error("VAULTPUB exchange failed: " + ex.error);
     }
@@ -106,13 +127,15 @@ inline std::vector<uint8_t> EnrollVaultPubKey(
     return vaultPubDer;
 }
 
-inline void SealCredentialToVault(
+// Single-ciphertext, multi-envelope vault sealing (WKV4)
+inline void SealCredentialToMultiVault(
     const WatchKeyCredentialPayload& cred,
-    const std::vector<uint8_t>& identityPubDer,
-    const std::vector<uint8_t>& vaultPubDer,
+    const std::vector<DeviceKeyMaterial>& targetDevices,
     const std::wstring& vaultPath)
 {
-    std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
+    if (targetDevices.empty()) {
+        throw std::runtime_error("At least one enrolled device is required to seal vault");
+    }
     std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
     std::string userSid = watchkey::crypto::WideToUtf8(cred.userSid);
     if (userSid.empty()) {
@@ -121,7 +144,7 @@ inline void SealCredentialToVault(
 
     watchkey::crypto::SecureBytes dek(watchkey::crypto::RandomBytes(32));
     auto iv = watchkey::crypto::RandomBytes(12);
-    auto aad = BuildCredentialAadV2(fp, machineGuid, userSid);
+    auto aad = BuildCredentialAadV4(machineGuid, userSid);
 
     auto ciphertext = watchkey::crypto::Aes256GcmEncrypt(
         dek.data.data(),
@@ -132,19 +155,24 @@ inline void SealCredentialToVault(
         aad.size()
     );
 
-    auto wrappedDek = watchkey::crypto::Rsa2048OaepSha256Mgf1Sha1Encrypt(
-        vaultPubDer,
-        dek.data.data(),
-        dek.data.size()
-    );
-    dek.Wipe();
-
-    watchkey::crypto::VaultEnvelope env;
-    env.identityFingerprint = fp;
+    watchkey::crypto::MultiVaultEnvelope env;
     env.userSid = userSid;
     std::memcpy(env.iv.data(), iv.data(), 12);
-    std::memcpy(env.wrappedDek.data(), wrappedDek.data(), 256);
     env.ciphertext = std::move(ciphertext);
+
+    for (const auto& dev : targetDevices) {
+        auto wrapped = watchkey::crypto::Rsa2048OaepSha256Mgf1Sha1Encrypt(
+            dev.vaultPubDer,
+            dek.data.data(),
+            dek.data.size()
+        );
+        watchkey::crypto::VaultDeviceSlot slot;
+        slot.deviceId = dev.deviceId;
+        slot.identityFingerprint = dev.identityFingerprint;
+        std::memcpy(slot.wrappedDek.data(), wrapped.data(), 256);
+        env.UpsertSlot(slot);
+    }
+    dek.Wipe();
 
     auto serialized = env.Serialize();
     auto protectedBlob = watchkey::crypto::DpapiProtectMachine(serialized.data(), serialized.size());
@@ -153,48 +181,61 @@ inline void SealCredentialToVault(
     watchkey::crypto::WriteFileBytes(vaultPath, protectedBlob.data(), protectedBlob.size());
 }
 
+// Single-device convenience wrapper (writes WKV4 with 1 slot)
+inline void SealCredentialToVault(
+    const WatchKeyCredentialPayload& cred,
+    const std::vector<uint8_t>& identityPubDer,
+    const std::vector<uint8_t>& vaultPubDer,
+    const std::wstring& vaultPath)
+{
+    std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
+    DeviceKeyMaterial d;
+    d.deviceId = watchkey::crypto::DeviceIdFromFingerprint(fp);
+    d.identityFingerprint = fp;
+    d.vaultPubDer = vaultPubDer;
+    SealCredentialToMultiVault(cred, {d}, vaultPath);
+}
+
+struct UnwrapPolicyLimits {
+    std::string unlockPolicy = "silent_or_confirm"; // "silent_or_confirm" | "require_confirm" | "require_biometric"
+    int64_t maxRttMsSilent = 2000;
+    int64_t maxRttMsConfirmed = kConfirmedMaxRttMs;
+    int64_t maxRttMsBiometric = kBiometricMaxRttMs;
+};
+
 struct UnwrapResult {
     WatchKeyCredentialPayload cred{};
     int64_t connectMs = 0;
     int64_t rttMs = 0;
     bool reusedPreconnect = false;
     bool userConfirmed = false;
+    bool biometricConfirmed = false;
 
     ~UnwrapResult() {
         SecureZeroMemory(&cred, sizeof(cred));
     }
 };
 
-inline void UnwrapCredentialWithWatch(
-    watchkey::rfcomm::RfcommClient& client,
+// Unwrap only the 32-byte DEK via an authorized device transport (used by both unlock & passwordless slot expansion).
+inline watchkey::crypto::SecureBytes UnwrapDekWithDevice(
+    watchkey::transport::ITransport& transport,
     const std::vector<uint8_t>& identityPubDer,
-    const std::wstring& vaultPath,
-    int64_t maxRttMs,
-    UnwrapResult& outResult,
+    const std::array<uint8_t, 256>& wrappedDek,
+    const UnwrapPolicyLimits& policy,
+    int64_t& outConnectMs,
+    int64_t& outRttMs,
+    bool& outReusedPreconnect,
+    bool& outUserConfirmed,
+    bool& outBiometricConfirmed,
     const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
 {
-    SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
-    outResult.userConfirmed = false;
-
-    std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
-    std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
-
-    auto diskBlob = watchkey::crypto::ReadFileBytes(vaultPath);
-    auto rawEnv = watchkey::crypto::DpapiUnprotectMachine(diskBlob.data(), diskBlob.size());
-    auto env = watchkey::crypto::VaultEnvelope::Deserialize(rawEnv.data.data(), rawEnv.data.size());
-    rawEnv.Wipe();
-
-    if (env.identityFingerprint != fp) {
-        throw std::runtime_error("Vault identity fingerprint mismatch");
-    }
-
     auto pcPrivBlob = watchkey::crypto::LoadPcIdentityKey(pcKeyPath);
 
     watchkey::crypto::EphemeralEcdhP256 eph;
     auto pcEphPub = eph.ExportPublicKeyUncompressed();
     auto nonce = watchkey::crypto::RandomBytes(16);
 
-    auto wrappedDekHash = watchkey::crypto::Sha256(env.wrappedDek.data(), env.wrappedDek.size());
+    auto wrappedDekHash = watchkey::crypto::Sha256(wrappedDek.data(), wrappedDek.size());
     std::vector<uint8_t> pcSignInput;
     pcSignInput.reserve(sizeof(kPcUnwrapSignDomain) + 16 + 65 + 32);
     pcSignInput.insert(pcSignInput.end(), kPcUnwrapSignDomain, kPcUnwrapSignDomain + sizeof(kPcUnwrapSignDomain));
@@ -209,19 +250,17 @@ inline void UnwrapCredentialWithWatch(
     payload.reserve(16 + 65 + 256 + 64);
     payload.insert(payload.end(), nonce.begin(), nonce.end());
     payload.insert(payload.end(), pcEphPub.begin(), pcEphPub.end());
-    payload.insert(payload.end(), env.wrappedDek.begin(), env.wrappedDek.end());
+    payload.insert(payload.end(), wrappedDek.begin(), wrappedDek.end());
     payload.insert(payload.end(), pcSigRaw64.begin(), pcSigRaw64.end());
 
-    // Defer RTT limit enforcement until after watch signature verifies whether user confirmation popup was used.
-    auto ex = client.Exchange(kWatchKeyOpUnwrap, payload, 0);
+    auto ex = transport.Exchange(kWatchKeyOpUnwrap, payload, 0);
     if (!ex.ok) {
         throw std::runtime_error(ex.error);
     }
-    outResult.connectMs = ex.connectMs;
-    outResult.rttMs = ex.rttMs;
-    outResult.reusedPreconnect = ex.reusedPreconnect;
+    outConnectMs = ex.connectMs;
+    outRttMs = ex.rttMs;
+    outReusedPreconnect = ex.reusedPreconnect;
 
-    // v2 response: [ver(1B)=0x02][flags(1B)][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig]
     const auto& resp = ex.data;
     constexpr size_t kEnvBlobLen = 65 + 12 + 48; // 125
     if (resp.size() < 2 + kEnvBlobLen + 2 || resp[0] != 0x02) {
@@ -249,12 +288,26 @@ inline void UnwrapCredentialWithWatch(
         throw std::runtime_error("UNWRAP ECDSA identity signature verification failed");
     }
 
-    bool confirmedByUser = (flags & kWatchKeyUnwrapFlagUserConfirmed) != 0;
-    outResult.userConfirmed = confirmedByUser;
-    int64_t effectiveMaxRtt = confirmedByUser ? std::max<int64_t>(maxRttMs, kConfirmedMaxRttMs) : maxRttMs;
+    outUserConfirmed = (flags & kWatchKeyUnwrapFlagUserConfirmed) != 0;
+    outBiometricConfirmed = (flags & kWatchKeyUnwrapFlagBiometricConfirmed) != 0;
+
+    // Enforce device unlock policy strictly against signed flags
+    if (policy.unlockPolicy == "require_biometric" && !(outUserConfirmed && outBiometricConfirmed)) {
+        throw std::runtime_error("Device policy requires biometric confirmation");
+    }
+    if (policy.unlockPolicy == "require_confirm" && !outUserConfirmed) {
+        throw std::runtime_error("Device policy requires explicit user confirmation");
+    }
+
+    int64_t effectiveMaxRtt = policy.maxRttMsSilent;
+    if (outBiometricConfirmed) {
+        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, policy.maxRttMsBiometric);
+    } else if (outUserConfirmed) {
+        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, policy.maxRttMsConfirmed);
+    }
     if (effectiveMaxRtt > 0 && ex.rttMs > effectiveMaxRtt) {
         throw std::runtime_error(
-            "RFCOMM RTT exceeded limit (" + std::to_string(ex.rttMs) + "ms > " + std::to_string(effectiveMaxRtt) + "ms)");
+            "Transport RTT exceeded limit (" + std::to_string(ex.rttMs) + "ms > " + std::to_string(effectiveMaxRtt) + "ms)");
     }
 
     const uint8_t* watchEphPub = envBlob;
@@ -285,8 +338,52 @@ inline void UnwrapCredentialWithWatch(
         dek.Wipe();
         throw std::runtime_error("Unwrapped DEK length is not 32 bytes");
     }
+    return dek;
+}
 
-    auto credAad = BuildCredentialAadV2(fp, machineGuid, env.userSid);
+inline void UnwrapCredentialWithDevice(
+    watchkey::transport::ITransport& transport,
+    const std::vector<uint8_t>& identityPubDer,
+    const std::wstring& vaultPath,
+    const UnwrapPolicyLimits& policy,
+    UnwrapResult& outResult,
+    const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
+{
+    SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
+    outResult.userConfirmed = false;
+    outResult.biometricConfirmed = false;
+
+    std::string fp = watchkey::crypto::CalculateFingerprint(identityPubDer);
+    std::string devId = watchkey::crypto::DeviceIdFromFingerprint(fp);
+    std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
+
+    auto diskBlob = watchkey::crypto::ReadFileBytes(vaultPath);
+    auto rawEnv = watchkey::crypto::DpapiUnprotectMachine(diskBlob.data(), diskBlob.size());
+    auto env = watchkey::crypto::MultiVaultEnvelope::DeserializeAny(rawEnv.data.data(), rawEnv.data.size());
+    rawEnv.Wipe();
+
+    const auto* slot = env.FindSlot(devId, fp);
+    if (!slot) {
+        throw std::runtime_error("No vault slot found for device " + devId);
+    }
+
+    auto dek = UnwrapDekWithDevice(
+        transport,
+        identityPubDer,
+        slot->wrappedDek,
+        policy,
+        outResult.connectMs,
+        outResult.rttMs,
+        outResult.reusedPreconnect,
+        outResult.userConfirmed,
+        outResult.biometricConfirmed,
+        pcKeyPath
+    );
+
+    auto credAad = env.isLegacyV3
+        ? BuildCredentialAadV2(fp, machineGuid, env.userSid)
+        : BuildCredentialAadV4(machineGuid, env.userSid);
+
     auto plaintext = watchkey::crypto::Aes256GcmDecrypt(
         dek.data.data(),
         env.iv.data(),
@@ -310,6 +407,103 @@ inline void UnwrapCredentialWithWatch(
         SecureZeroMemory(&outResult.cred, sizeof(outResult.cred));
         throw std::runtime_error("Vault credential UserSID mismatch");
     }
+}
+
+// Backward-compatible overload for single-device callers
+inline void UnwrapCredentialWithWatch(
+    watchkey::transport::ITransport& transport,
+    const std::vector<uint8_t>& identityPubDer,
+    const std::wstring& vaultPath,
+    int64_t maxRttMs,
+    UnwrapResult& outResult,
+    const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
+{
+    UnwrapPolicyLimits policy;
+    policy.maxRttMsSilent = maxRttMs;
+    UnwrapCredentialWithDevice(transport, identityPubDer, vaultPath, policy, outResult, pcKeyPath);
+}
+
+// Passwordless multi-device expansion: unwrap DEK using an existing authorized device,
+// wrap for the new device's vault public key, and upsert its slot in WKV4 vault.bin.
+inline void AddDeviceSlotWithExistingDevice(
+    watchkey::transport::ITransport& existingTransport,
+    const std::vector<uint8_t>& existingIdPubDer,
+    const DeviceKeyMaterial& newDevice,
+    const std::wstring& vaultPath,
+    const UnwrapPolicyLimits& existingPolicy = {},
+    const std::wstring& pcKeyPath = WATCHKEY_PC_KEY_PATH)
+{
+    std::string existingFp = watchkey::crypto::CalculateFingerprint(existingIdPubDer);
+    std::string existingDevId = watchkey::crypto::DeviceIdFromFingerprint(existingFp);
+    std::string machineGuid = watchkey::crypto::ReadWindowsMachineGuid();
+
+    auto diskBlob = watchkey::crypto::ReadFileBytes(vaultPath);
+    auto rawEnv = watchkey::crypto::DpapiUnprotectMachine(diskBlob.data(), diskBlob.size());
+    auto env = watchkey::crypto::MultiVaultEnvelope::DeserializeAny(rawEnv.data.data(), rawEnv.data.size());
+    rawEnv.Wipe();
+
+    const auto* existingSlot = env.FindSlot(existingDevId, existingFp);
+    if (!existingSlot) {
+        throw std::runtime_error("Existing device has no slot in vault");
+    }
+
+    int64_t connMs = 0, rttMs = 0;
+    bool pre = false, conf = false, bio = false;
+    auto dek = UnwrapDekWithDevice(
+        existingTransport, existingIdPubDer, existingSlot->wrappedDek, existingPolicy,
+        connMs, rttMs, pre, conf, bio, pcKeyPath);
+
+    // If upgrading from legacy WKV3, re-encrypt ciphertext under WKV4 AAD with the same DEK.
+    if (env.isLegacyV3) {
+        auto oldAad = BuildCredentialAadV2(existingFp, machineGuid, env.userSid);
+        auto pt = watchkey::crypto::Aes256GcmDecrypt(
+            dek.data.data(), env.iv.data(), env.ciphertext.data(), env.ciphertext.size(),
+            oldAad.data(), oldAad.size());
+        auto newIv = watchkey::crypto::RandomBytes(12);
+        auto newAad = BuildCredentialAadV4(machineGuid, env.userSid);
+        env.ciphertext = watchkey::crypto::Aes256GcmEncrypt(
+            dek.data.data(), newIv.data(), pt.data.data(), pt.data.size(),
+            newAad.data(), newAad.size());
+        pt.Wipe();
+        std::memcpy(env.iv.data(), newIv.data(), 12);
+        env.isLegacyV3 = false;
+    }
+
+    auto wrappedNew = watchkey::crypto::Rsa2048OaepSha256Mgf1Sha1Encrypt(
+        newDevice.vaultPubDer, dek.data.data(), dek.data.size());
+    dek.Wipe();
+
+    watchkey::crypto::VaultDeviceSlot newSlot;
+    newSlot.deviceId = newDevice.deviceId;
+    newSlot.identityFingerprint = newDevice.identityFingerprint;
+    std::memcpy(newSlot.wrappedDek.data(), wrappedNew.data(), 256);
+    env.UpsertSlot(newSlot);
+
+    auto serialized = env.Serialize();
+    auto protectedBlob = watchkey::crypto::DpapiProtectMachine(serialized.data(), serialized.size());
+    watchkey::crypto::SecureWipe(serialized);
+    watchkey::crypto::WriteFileBytes(vaultPath, protectedBlob.data(), protectedBlob.size());
+}
+
+// Revoke a device slot from WKV4 vault without requiring password re-entry
+inline bool RevokeDeviceSlotFromVault(const std::string& deviceId, const std::wstring& vaultPath) {
+    auto diskBlob = watchkey::crypto::ReadFileBytes(vaultPath);
+    auto rawEnv = watchkey::crypto::DpapiUnprotectMachine(diskBlob.data(), diskBlob.size());
+    auto env = watchkey::crypto::MultiVaultEnvelope::DeserializeAny(rawEnv.data.data(), rawEnv.data.size());
+    rawEnv.Wipe();
+
+    if (env.isLegacyV3) {
+        throw std::runtime_error("Cannot revoke slot from legacy WKV3 vault; re-seal vault first");
+    }
+    if (!env.RemoveSlot(deviceId)) {
+        return false;
+    }
+
+    auto serialized = env.Serialize();
+    auto protectedBlob = watchkey::crypto::DpapiProtectMachine(serialized.data(), serialized.size());
+    watchkey::crypto::SecureWipe(serialized);
+    watchkey::crypto::WriteFileBytes(vaultPath, protectedBlob.data(), protectedBlob.size());
+    return true;
 }
 
 } // namespace watchkey::vault

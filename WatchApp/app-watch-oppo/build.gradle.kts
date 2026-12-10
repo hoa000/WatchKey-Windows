@@ -1,5 +1,12 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
+}
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -19,8 +26,24 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        create("release") {
+            val sf = localProps.getProperty("watchkey.release.storeFile")
+            if (!sf.isNullOrBlank()) {
+                storeFile = rootProject.file(sf)
+                storePassword = localProps.getProperty("watchkey.release.storePassword")
+                keyAlias = localProps.getProperty("watchkey.release.keyAlias")
+                keyPassword = localProps.getProperty("watchkey.release.keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            val sf = localProps.getProperty("watchkey.release.storeFile")
+            if (!sf.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**")
@@ -35,7 +58,8 @@ android {
 }
 
 dependencies {
-    // OPPO 公共控件库。请将 AAR 放在 app/libs/ 目录。
+    implementation(project(":watchkey-core"))
+    // OPPO 公共控件库。请将 AAR 放在 app-watch-oppo/libs/ 目录。
     implementation(files("libs/heytap-widget-v7.0.18.aar"))
     implementation("androidx.constraintlayout:constraintlayout:2.2.1")
     implementation(libs.androidx.activity.ktx)

@@ -182,7 +182,32 @@
 
 ---
 
-## 六、构建、部署、排障与紧急恢复手册
+## 六、阶段 7：多设备与跨形态兼容架构升级（分支 `feat/multi-device-arch`）
+
+> 稳定基线：`master` 分支已打标签 `v1.1.0-single-device-stable`；本阶段全部开发均在独立分支 `feat/multi-device-arch` 推进。
+
+### 6.1 已完成实现与编译验证（2026-12-10）
+1. **PC 端多设备注册表、`ITransport` 抽象与 `WKV4` 单密文多信封（`NativeService/`）**：
+   * 新增 [WatchKeyTransport.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyTransport.h)（`ITransport` 纯虚接口），`RfcommClient` 实现该接口，上层 `WatchKeyVaultOps.h` 与底层传输彻底解耦，为未来 iOS BLE GATT / LAN TLS 留出扩展口；
+   * 新增 [WatchKeyDeviceRegistry.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyDeviceRegistry.h)（`C:\ProgramData\WatchKey\devices.json` 零依赖 JSON 读写 + 自动从旧 `config.ini` 无缝迁移）；
+   * 升级 [WatchKeyCrypto.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyCrypto.h) 与 [WatchKeyVaultOps.h](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyVaultOps.h) 实现 `WKV4` 单密文多信封（1 份 AES-GCM 密文 + N 份每设备 `wrappedDek` 槽位），支持通过已有在线设备**免重输密码扩容**（`add-device-slot`）、单设备吊销（`revoke-device`）以及对旧 `WKV3` 保险库的透明向后兼容；
+   * 升级 [WatchKeyService.cpp](file:///D:/pycharm/WatchKey-Windows/NativeService/WatchKeyService.cpp) 解析 BLE 30 字节单包广播（18B `7d2a0001-...` UUID + 12B `0x7D2A` Manufacturer Data 含 6B `short_id` 与形态/触发/充电标志位），按设备维护独立 RSSI 窗口、独立阈值、主备优先级调度与自动锁屏聚合；
+   * `WatchKeyCryptoTests.cpp` 扩充至 **34 项断言 100% 通过**，全部 C++ 二进制 `/W4 /WX /guard:cf /sdl /Qspectre /CETCOMPAT` 零警告通过。
+2. **Android 多 Gradle Module 拆分与 `PresenceGate` 抽象（`WatchApp/`）**：
+   * 拆分为 `:watchkey-core`（零厂商依赖核心 + 30B BLE 广播 + `PresenceGate` + 通用 `WatchKeyRfcommServer`）、`:app-watch-oppo`（严格沿用 `applicationId = "com.watchkey.app"` 与原 Keystore 别名，零破坏现有 Watch X3 指纹）与 `:app-watch-wearos-android`（通用 Android / Wear OS 手表版，自动探测 LLOB 并在无传感器机型降级为强制轻触确认），两款手表 APK 均编译通过。
+3. **桌面控制面板多设备管理 UI（`WatchKeyManager/`）**：
+   * 接入 `devices.json` 与多设备 `status.json`，在「距离与设备」页新增已配对设备列表（显示主/备优先级、设备类型与实时 dBm）、添加设备（自动免密扩容）、设为优先与吊销功能。
+
+### 6.2 后续待办：Android 手机端（`:app-phone`）与 iOS 扩展计划
+* **`:app-phone`（Android 手机解锁模块，暂缓实施、协议已预留）**：
+  * 复用 `:watchkey-core`（`WatchKeyKeyManager`、`WatchKeyVaultKeyManager`、`WatchKeyRfcommServer`、`WatchKeyBleAdvertiser(DEVICE_TYPE_PHONE)`）；
+  * UI 采用 Material 3 + 系统下拉快捷磁贴（`TileService`）默认按需触发 30 秒突发 BLE 广播（`FLAG_ON_DEMAND = 0x04`，零后台耗电、不怕国产 ROM 杀后台），并保留可选亮屏常驻开关；
+  * 门禁强制采用 `Keyguard 未锁屏 + BiometricPrompt（指纹/人脸生物识别）`，响应签入 `FLAG_USER_CONFIRMED | FLAG_BIOMETRIC_CONFIRMED (0x03)`，PC 端 `unlock_policy = "require_biometric"` 已就绪强制校验该标志位并放宽 RTT 至 20 秒。
+* **iOS / Apple Watch 扩展**：通过实现 `watchkey::transport::ITransport` 的 BLE GATT 传输后端接入，无需改动上层 `WatchKeyVaultOps.h` 与 `WKV4` 保险库。
+
+---
+
+## 七、构建、部署、排障与紧急恢复手册
 
 ### 6.1 构建与安装命令
 * **Windows 原生 C++ 套件**（`WatchKeyService.exe` / `WatchKeyVaultCli.exe` / `WatchKeyCredentialProvider.dll`）：

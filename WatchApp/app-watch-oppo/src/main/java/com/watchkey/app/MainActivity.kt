@@ -8,18 +8,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
+import android.view.View
 import android.widget.TextView
 import com.heytap.wearable.support.widget.HeyMainTitleBar
 import com.heytap.wearable.support.widget.HeyShapeButton
 import com.heytap.wearable.support.widget.HeySwitch
+import com.watchkey.core.WatchKeyKeyManager
+import com.watchkey.core.WatchKeyVaultKeyManager
 import androidx.core.content.ContextCompat
 
 class MainActivity : Activity() {
 
+    private lateinit var statusDot: View
     private lateinit var statusText: TextView
+    private lateinit var subStatusText: TextView
     private lateinit var startButton: HeyShapeButton
     private lateinit var confirmPopupSwitch: HeySwitch
 
@@ -34,16 +40,15 @@ class MainActivity : Activity() {
         ) {
             if (intent?.action != WatchKeyService.ACTION_STATUS) return
 
-            val status = intent.getStringExtra(
-                WatchKeyService.EXTRA_STATUS
-            ) ?: "状态未知"
-
-            val running = intent.getBooleanExtra(
-                WatchKeyService.EXTRA_RUNNING,
-                false
+            val status = intent.getStringExtra(WatchKeyService.EXTRA_STATUS) ?: "状态未知"
+            val subStatus = intent.getStringExtra(WatchKeyService.EXTRA_SUB_STATUS) ?: ""
+            val running = intent.getBooleanExtra(WatchKeyService.EXTRA_RUNNING, false)
+            val dotColor = intent.getIntExtra(
+                WatchKeyService.EXTRA_DOT_COLOR,
+                if (running) WatchKeyService.COLOR_GREEN else WatchKeyService.COLOR_GRAY
             )
 
-            renderStatus(status, running)
+            renderStatus(status, subStatus, running, dotColor)
         }
     }
 
@@ -59,7 +64,9 @@ class MainActivity : Activity() {
                 14f
             )
 
+        statusDot = findViewById(R.id.view_status_dot)
         statusText = findViewById(R.id.tv_status)
+        subStatusText = findViewById(R.id.tv_sub_status)
         startButton = findViewById(R.id.btn_start)
         confirmPopupSwitch = findViewById(R.id.switch_confirm_popup)
 
@@ -86,7 +93,7 @@ class MainActivity : Activity() {
             }
         }
 
-        renderStatus("读取广播状态…", false, true)
+        renderStatus("已关闭", defaultSubStatus(), false, WatchKeyService.COLOR_GRAY)
     }
 
     override fun onStart() {
@@ -199,10 +206,7 @@ class MainActivity : Activity() {
         if (hasBluetoothPermissions()) {
             startWatchKeyService()
         } else {
-            renderStatus(
-                "请授予附近设备/蓝牙权限后再开始广播",
-                false
-            )
+            renderStatus("无权限", "请授予蓝牙权限", false, WatchKeyService.COLOR_RED)
         }
     }
 
@@ -245,17 +249,10 @@ class MainActivity : Activity() {
                 intent
             )
 
-            renderStatus(
-                "正在启动 BLE 广播…",
-                false,
-                true
-            )
+            renderStatus("启动中…", defaultSubStatus(), false, WatchKeyService.COLOR_BLUE, true)
 
         } catch (e: Exception) {
-            renderStatus(
-                "无法启动后台服务：${e.message ?: "未知错误"}",
-                false
-            )
+            renderStatus("启动失败", e.message ?: "请重试", false, WatchKeyService.COLOR_RED)
         }
     }
 
@@ -269,19 +266,15 @@ class MainActivity : Activity() {
 
         try {
             startService(intent)
-
-            renderStatus(
-                "正在停止广播…",
-                true,
-                true
-            )
-
+            renderStatus("关闭中…", defaultSubStatus(), true, WatchKeyService.COLOR_GRAY, true)
         } catch (e: Exception) {
-            renderStatus(
-                "停止服务失败：${e.message ?: "未知错误"}",
-                true
-            )
+            renderStatus("关闭失败", e.message ?: "请重试", true, WatchKeyService.COLOR_RED)
         }
+    }
+
+    private fun defaultSubStatus(): String {
+        val paired = WatchKeyVaultKeyManager.getBoundPcPublicKey(this) != null
+        return if (paired) "手表待机 · 已配对" else "手表待机 · 未配对"
     }
 
     /**
@@ -307,29 +300,28 @@ class MainActivity : Activity() {
         if (WatchKeyService.runtimeServiceActive) {
             renderStatus(
                 WatchKeyService.runtimeStatus,
-                WatchKeyService.runtimeRunning
+                WatchKeyService.runtimeSubStatus,
+                WatchKeyService.runtimeRunning,
+                WatchKeyService.runtimeDotColor
             )
         } else {
-            renderStatus(
-                "尚未开始广播",
-                false
-            )
+            renderStatus("已关闭", defaultSubStatus(), false, WatchKeyService.COLOR_GRAY)
         }
     }
 
     private fun renderStatus(
         status: String,
+        subStatus: String,
         running: Boolean,
+        dotColor: Int,
         busy: Boolean = false
     ) {
         statusText.text = status
+        subStatusText.text = subStatus
+        (statusDot.background?.mutate() as? GradientDrawable)?.setColor(dotColor)
 
         isBroadcastRunning = running
-
-        startButton.setText(
-            if (running) "停止广播" else "开始广播"
-        )
-
+        startButton.setText(if (running) "关闭" else "开启")
         startButton.isEnabled = !busy
     }
 

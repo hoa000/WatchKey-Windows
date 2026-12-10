@@ -22,15 +22,18 @@ static const GUID CLSID_WatchKeyZeroProvider =
 #define WATCHKEY_CP_PIPE_SDDL    L"D:(A;;GA;;;SY)"
 #define WATCHKEY_GRANT_EVENT_NAME L"Global\\WatchKeyGrantReady"
 
-#define WATCHKEY_SERVICE_NAME    L"WatchKeyService"
-#define WATCHKEY_DATA_DIR        L"C:\\ProgramData\\WatchKey"
-#define WATCHKEY_CONFIG_PATH     L"C:\\ProgramData\\WatchKey\\config.ini"
-#define WATCHKEY_VAULT_PATH      L"C:\\ProgramData\\WatchKey\\vault.bin"
-#define WATCHKEY_ID_PUB_PATH     L"C:\\ProgramData\\WatchKey\\watchkey_public_key.der"
-#define WATCHKEY_VAULT_PUB_PATH  L"C:\\ProgramData\\WatchKey\\watchkey_vault_pubkey.der"
-#define WATCHKEY_PC_KEY_PATH     L"C:\\ProgramData\\WatchKey\\pc_identity_key.bin"
-#define WATCHKEY_SERVICE_LOG     L"C:\\ProgramData\\WatchKey\\watchkey-service.log"
-#define WATCHKEY_STATUS_PATH     L"C:\\ProgramData\\WatchKey\\status.json"
+#define WATCHKEY_SERVICE_NAME      L"WatchKeyService"
+#define WATCHKEY_DATA_DIR          L"C:\\ProgramData\\WatchKey"
+#define WATCHKEY_DEVICES_DIR       L"C:\\ProgramData\\WatchKey\\devices"
+#define WATCHKEY_DEVICES_JSON_PATH L"C:\\ProgramData\\WatchKey\\devices.json"
+#define WATCHKEY_CONFIG_PATH       L"C:\\ProgramData\\WatchKey\\config.ini"
+#define WATCHKEY_VAULT_PATH        L"C:\\ProgramData\\WatchKey\\vault.bin"
+#define WATCHKEY_ID_PUB_PATH       L"C:\\ProgramData\\WatchKey\\watchkey_public_key.der"
+#define WATCHKEY_VAULT_PUB_PATH    L"C:\\ProgramData\\WatchKey\\watchkey_vault_pubkey.der"
+#define WATCHKEY_PC_KEY_PATH       L"C:\\ProgramData\\WatchKey\\pc_identity_key.bin"
+#define WATCHKEY_SERVICE_LOG       L"C:\\ProgramData\\WatchKey\\watchkey-service.log"
+#define WATCHKEY_STATUS_PATH       L"C:\\ProgramData\\WatchKey\\status.json"
+#define WATCHKEY_USER_INPUT_PATH   L"C:\\ProgramData\\WatchKey\\user-input.json"
 
 // Restrict ProgramData\WatchKey to SYSTEM + Administrators only
 #define WATCHKEY_DIR_SDDL        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -101,4 +104,13 @@ constexpr uint8_t kWatchKeyOpAuth     = 0x00;
 constexpr uint8_t kWatchKeyOpUnwrap   = 0x01;
 constexpr uint8_t kWatchKeyOpVaultPub = 0x02;
 
-constexpr uint8_t kWatchKeyUnwrapFlagUserConfirmed = 0x01;
+constexpr uint8_t kWatchKeyUnwrapFlagUserConfirmed      = 0x01;
+constexpr uint8_t kWatchKeyUnwrapFlagBiometricConfirmed = 0x02;
+
+// BLE 30-byte single-packet Manufacturer Specific Data identification
+// [CompanyId(2B LE): 0x7D2A][ver(1B): 0x01][flags(1B)][short_id(6B)]
+constexpr uint16_t kWatchKeyBleCompanyId     = 0x7D2A;
+constexpr uint8_t  kWatchKeyBleMfgVersion    = 0x01;
+constexpr uint8_t  kWatchKeyBleFlagTypeMask  = 0x03; // 0=watch, 1=phone, 2=ios
+constexpr uint8_t  kWatchKeyBleFlagOnDemand  = 0x04;
+constexpr uint8_t  kWatchKeyBleFlagCharging  = 0x08;

@@ -54,14 +54,14 @@
                                Appearance="Transparent" Padding="12,10" Margin="0,0,0,4" Click="Nav_Click" Tag="Distance">
                         <StackPanel Orientation="Horizontal">
                             <ui:SymbolIcon Symbol="Bluetooth24" FontSize="17" Margin="0,0,10,0"/>
-                            <TextBlock Text="距离设置" FontSize="13.5" VerticalAlignment="Center"/>
+                            <TextBlock Text="设备与配对" FontSize="13.5" VerticalAlignment="Center"/>
                         </StackPanel>
                     </ui:Button>
                     <ui:Button x:Name="NavSecurity" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                                Appearance="Transparent" Padding="12,10" Click="Nav_Click" Tag="Security">
                         <StackPanel Orientation="Horizontal">
-                            <ui:SymbolIcon Symbol="ShieldKeyhole24" FontSize="17" Margin="0,0,10,0"/>
-                            <TextBlock Text="账户与系统" FontSize="13.5" VerticalAlignment="Center"/>
+                            <ui:SymbolIcon Symbol="Settings24" FontSize="17" Margin="0,0,10,0"/>
+                            <TextBlock Text="系统与日志" FontSize="13.5" VerticalAlignment="Center"/>
                         </StackPanel>
                     </ui:Button>
                 </StackPanel>
@@ -72,7 +72,26 @@
                 <!-- Page 1: Home -->
                 <ScrollViewer x:Name="PageHome" VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="0,0,4,16">
-                        <TextBlock Text="主页" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                        <TextBlock Text="主页" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,14"/>
+
+                        <!-- First-time 3-step quick setup guide (auto-hides once all 3 steps are done) -->
+                        <ui:Card x:Name="CardOnboarding" Padding="16,14" Margin="0,0,0,14" Visibility="Collapsed">
+                            <StackPanel>
+                                <TextBlock Text="快速上手（3 步开启手表免手解锁）" FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                                <DockPanel Margin="0,0,0,8">
+                                    <ui:Button x:Name="BtnStepPair" DockPanel.Dock="Right" Content="去配对" Appearance="Primary" Padding="12,4" Click="BtnStepPair_Click"/>
+                                    <TextBlock x:Name="LblStepPair" Text="1. 配对你的手表设备" VerticalAlignment="Center" FontSize="13"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <ui:Button x:Name="BtnStepVault" DockPanel.Dock="Right" Content="保存密码" Appearance="Secondary" Padding="12,4" Click="BtnOpenSealDialog_Click"/>
+                                    <TextBlock x:Name="LblStepVault" Text="2. 加密保存电脑登录密码" VerticalAlignment="Center" FontSize="13"/>
+                                </DockPanel>
+                                <DockPanel>
+                                    <ui:Button x:Name="BtnStepCp" DockPanel.Dock="Right" Content="一键开启" Appearance="Secondary" Padding="12,4" Click="BtnStepCp_Click"/>
+                                    <TextBlock x:Name="LblStepCp" Text="3. 开启 Windows 锁屏解锁支持" VerticalAlignment="Center" FontSize="13"/>
+                                </DockPanel>
+                            </StackPanel>
+                        </ui:Card>
 
                         <!-- Clean Watch Hero Card -->
                         <ui:Card Padding="20" Margin="0,0,0,16">
@@ -162,7 +181,37 @@
 
                     <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
                         <StackPanel Margin="0,0,4,16">
-                            <TextBlock Text="距离设置" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                            <TextBlock Text="距离与设备" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,14"/>
+
+                            <!-- Multi-device switcher & actions card -->
+                            <ui:Card Padding="14,12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,10">
+                                        <ui:Button DockPanel.Dock="Right" Content="添加设备" Icon="{ui:SymbolIcon Add24}" Appearance="Primary" Padding="12,6" Click="BtnAddDevice_Click"/>
+                                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                                            <TextBlock Text="已配对设备" FontSize="14" FontWeight="Medium"/>
+                                            <TextBlock x:Name="LblDeviceSummary" Text="正在读取设备列表..." FontSize="12" Opacity="0.65" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <ComboBox x:Name="CmbDevices" Margin="0,0,0,10" SelectionChanged="CmbDevices_SelectionChanged"/>
+                                    <WrapPanel>
+                                        <ui:Button Content="重新配对" Appearance="Secondary" Padding="10,5" Margin="0,0,8,0" Click="BtnEnroll_Click"/>
+                                        <ui:Button Content="设为优先" Appearance="Secondary" Padding="10,5" Margin="0,0,8,0" Click="BtnPromoteDevice_Click"/>
+                                        <ui:Button Content="删除设备" Appearance="Secondary" Padding="10,5" Click="BtnRevokeDevice_Click"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </ui:Card>
+
+                            <!-- Vault Password Card (co-located with pairing for 1-stop setup) -->
+                            <ui:CardControl Icon="{ui:SymbolIcon Key24}" Margin="0,0,0,16">
+                                <ui:CardControl.Header>
+                                    <StackPanel>
+                                        <TextBlock Text="电脑登录密码（安全保险库）" FontSize="14" FontWeight="Medium"/>
+                                        <TextBlock x:Name="LblSecVaultState" Text="检测中..." FontSize="12" Opacity="0.62"/>
+                                    </StackPanel>
+                                </ui:CardControl.Header>
+                                <ui:Button Content="修改 / 保存密码" Icon="{ui:SymbolIcon Password24}" Appearance="Secondary" Click="BtnOpenSealDialog_Click"/>
+                            </ui:CardControl>
 
                             <TextBlock Text="解锁灵敏度" FontSize="14" FontWeight="SemiBold" Margin="2,0,0,8" Opacity="0.8"/>
                             <UniformGrid Columns="3" Margin="0,0,0,14">
@@ -207,7 +256,7 @@
                                 <ui:CardExpander.Header>
                                     <StackPanel>
                                         <TextBlock Text="专业微调（高级）" FontSize="14" FontWeight="Medium"/>
-                                        <TextBlock Text="手动调整信号阈值、防误锁时间与手表蓝牙地址（点击各参数旁 ? 查看说明）" FontSize="12" Opacity="0.62"/>
+                                        <TextBlock Text="手动调整信号阈值与防误锁等待时间（点击各参数旁 ? 查看说明）" FontSize="12" Opacity="0.62"/>
                                     </StackPanel>
                                 </ui:CardExpander.Header>
                                 <StackPanel Margin="4,8,4,4">
@@ -248,12 +297,6 @@
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
-                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
-                                                <TextBlock Text="手表蓝牙地址" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
-                                                <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="BtAddr" Click="FieldHelp_Click"/>
-                                            </StackPanel>
-                                            <ui:TextBox x:Name="TxtBtAddr" Margin="0,0,0,10" TextChanged="AdvancedField_Changed"/>
-
                                             <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                                                 <TextBlock Text="键鼠空闲防误锁（秒，0=关闭）" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
                                                 <ui:Button Icon="{ui:SymbolIcon QuestionCircle16}" Appearance="Transparent" Padding="2" Margin="3,0,0,0" Opacity="0.6" ToolTip="点击查看说明" Tag="AutoLockIdle" Click="FieldHelp_Click"/>
@@ -321,30 +364,10 @@
                     </ui:Card>
                 </Grid>
 
-                <!-- Page 3: Account & System -->
+                <!-- Page 3: System & Logs -->
                 <ScrollViewer x:Name="PageSecurity" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="0,0,4,16">
-                        <TextBlock Text="账户与系统" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,16"/>
-
-                        <ui:CardControl Icon="{ui:SymbolIcon Key24}" Margin="0,0,0,8">
-                            <ui:CardControl.Header>
-                                <StackPanel>
-                                    <TextBlock Text="电脑登录密码" FontSize="14" FontWeight="Medium"/>
-                                    <TextBlock x:Name="LblSecVaultState" Text="检测中..." FontSize="12" Opacity="0.62"/>
-                                </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:Button Content="修改密码" Icon="{ui:SymbolIcon Password24}" Appearance="Primary" Click="BtnOpenSealDialog_Click"/>
-                        </ui:CardControl>
-
-                        <ui:CardControl Icon="{ui:SymbolIcon ArrowSync24}" Margin="0,0,0,8">
-                            <ui:CardControl.Header>
-                                <StackPanel>
-                                    <TextBlock Text="重新配对手表" FontSize="14" FontWeight="Medium"/>
-                                    <TextBlock Text="更换手表或无法解锁时，重新同步手表安全密钥" FontSize="12" Opacity="0.62"/>
-                                </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:Button Content="重新配对" Appearance="Secondary" Click="BtnEnroll_Click"/>
-                        </ui:CardControl>
+                        <TextBlock Text="系统与日志" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,16"/>
 
                         <ui:CardControl Icon="{ui:SymbolIcon ShieldLock24}" Margin="0,0,0,8">
                             <ui:CardControl.Header>

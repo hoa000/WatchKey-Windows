@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WatchKeyTransport.h"
+
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
@@ -20,35 +22,29 @@ constexpr winrt::guid kRfcommWinrtUuid{
     0x7d2a0021, 0x8f3b, 0x4c91, {0xa2, 0xd0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}
 };
 
-struct ExchangeResult {
-    bool ok = false;
-    uint8_t status = 0xFF;
-    int64_t connectMs = 0;
-    int64_t rttMs = 0;
-    bool reusedPreconnect = false;
-    std::vector<uint8_t> data;
-    std::string error;
-};
+using ExchangeResult = watchkey::transport::ExchangeResult;
 
-class RfcommClient {
+class RfcommClient final : public watchkey::transport::ITransport {
 public:
     explicit RfcommClient(uint64_t btAddr) : btAddr_(btAddr) {}
-    ~RfcommClient() { CloseAll(); }
+    ~RfcommClient() override { CloseAll(); }
 
     RfcommClient(const RfcommClient&) = delete;
     RfcommClient& operator=(const RfcommClient&) = delete;
 
-    void ClosePreconnected() {
+    const char* TypeName() const override { return "rfcomm"; }
+
+    void ClosePreconnected() override {
         std::lock_guard<std::mutex> lock(mu_);
         DisposePreSocketLocked();
     }
 
-    void CloseAll() {
+    void CloseAll() override {
         std::lock_guard<std::mutex> lock(mu_);
         DisposeServiceLocked();
     }
 
-    bool Preconnect() {
+    bool Preconnect() override {
         std::lock_guard<std::mutex> lock(mu_);
         try {
             if (preSocket_) {
@@ -77,7 +73,7 @@ public:
         }
     }
 
-    ExchangeResult Exchange(uint8_t op, const std::vector<uint8_t>& payload, int64_t maxRttMs = 0) {
+    ExchangeResult Exchange(uint8_t op, const std::vector<uint8_t>& payload, int64_t maxRttMs = 0) override {
         std::lock_guard<std::mutex> lock(mu_);
         ExchangeResult res;
 

@@ -1,4 +1,4 @@
-package com.watchkey.app
+package com.watchkey.core
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -31,12 +31,9 @@ import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * WatchKey 密码保险库独立包装密钥管理器。
+ * WatchKey 密码保险库独立包装密钥管理器（零厂商依赖）。
  *
- * 严格与现有身份密钥 [WatchKeyKeyManager] (`watchkey_device_identity_v1`) 隔离：
- * - 使用独立别名 `watchkey_vault_wrap_v1`（RSA-2048 OAEP-SHA256）保存在 Android Keystore 中。
- * - 私钥永不离开 Keystore；仅在通过 PC 双向验签 + LLOB 在腕 + Keyguard 门禁后解包 DEK，
- *   并立即使用本次一次性 ECDH P-256 会话密钥重封装返回，随后清零内存中的 DEK。
+ * 严格保持既有 Keystore 别名 `watchkey_vault_wrap_v1` 与 SharedPreferences 键名兼容。
  */
 object WatchKeyVaultKeyManager {
 
@@ -48,8 +45,10 @@ object WatchKeyVaultKeyManager {
     private const val VAULT_UNWRAP_SIGN_DOMAIN = "WatchKey vault unwrap v1"
     private const val PC_UNWRAP_SIGN_DOMAIN = "WatchKey pc unwrap v1"
     private const val KEY_BOUND_PC_PUBKEY_B64 = "key_bound_pc_pubkey_b64"
+    const val PREFS_NAME = "watchkey_service_state"
 
     const val FLAG_USER_CONFIRMED: Byte = 0x01
+    const val FLAG_BIOMETRIC_CONFIRMED: Byte = 0x02
 
     @Synchronized
     private fun loadOrCreateVaultKeyPair(): KeyPair {
@@ -69,14 +68,11 @@ object WatchKeyVaultKeyManager {
             KEYSTORE_PROVIDER
         )
 
-        // Android 11 Keystore OAEPWithSHA-256AndMGF1Padding 需要同时声明 SHA256 与 SHA1 摘要
         val spec = KeyGenParameterSpec.Builder(
             VAULT_KEY_ALIAS,
             KeyProperties.PURPOSE_DECRYPT
         )
-            .setAlgorithmParameterSpec(
-                RSAKeyGenParameterSpec(2048, RSAKeyGenParameterSpec.F4)
-            )
+            .setAlgorithmParameterSpec(RSAKeyGenParameterSpec(2048, RSAKeyGenParameterSpec.F4))
             .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA1)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
             .setUserAuthenticationRequired(false)
@@ -91,22 +87,18 @@ object WatchKeyVaultKeyManager {
         return loadOrCreateVaultKeyPair().public.encoded.copyOf()
     }
 
-    /**
-     * 绑定已配对 PC 的 ECDSA P-256 身份公钥（65B 未压缩点 0x04 || X || Y）。
-     */
     @Synchronized
     fun saveBoundPcPublicKey(context: Context, pcPubUncompressed: ByteArray) {
         require(pcPubUncompressed.size == 65 && pcPubUncompressed[0] == 0x04.toByte()) {
             "invalid PC P-256 public key"
         }
-        // 验证曲线点合法性
         val ecGen = KeyPairGenerator.getInstance("EC")
         ecGen.initialize(ECGenParameterSpec("secp256r1"))
         val params = (ecGen.generateKeyPair().public as ECPublicKey).params
         decodeUncompressedP256PublicKey(pcPubUncompressed, params)
 
         val b64 = Base64.encodeToString(pcPubUncompressed, Base64.NO_WRAP)
-        context.getSharedPreferences(WatchKeyService.PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_BOUND_PC_PUBKEY_B64, b64)
             .apply()
@@ -117,7 +109,7 @@ object WatchKeyVaultKeyManager {
 
     @Synchronized
     fun getBoundPcPublicKey(context: Context): ByteArray? {
-        val b64 = context.getSharedPreferences(WatchKeyService.PREFS_NAME, Context.MODE_PRIVATE)
+        val b64 = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_BOUND_PC_PUBKEY_B64, null)
             ?: return null
         return try {
@@ -128,9 +120,6 @@ object WatchKeyVaultKeyManager {
         }
     }
 
-    /**
-     * 校验 PC 对 UNWRAP 请求的 ECDSA P-256 签名（64B raw r||s），阻断未授权设备预言机攻击。
-     */
     fun verifyPcUnwrapSignature(
         context: Context,
         nonce: ByteArray,
@@ -172,10 +161,6 @@ object WatchKeyVaultKeyManager {
         }
     }
 
-    /**
-     * 构造受现有身份密钥签名的保险库公钥响应包：
-     * [ver(1B)=0x02][pubLen(2B BE)][vaultPubDer(294B)][sigLen(1B)][ecdsaDerSig]
-     */
     fun buildSignedVaultPublicKeyResponse(nonce: ByteArray): ByteArray {
         require(nonce.size == 16) { "nonce must be 16 bytes" }
         val pubDer = getVaultPublicKeyEncoded()
@@ -198,18 +183,11 @@ object WatchKeyVaultKeyManager {
         return out
     }
 
-    /**
-     * 解包 PC 传来的 RSA-OAEP 密文 DEK，并用一次性 ECDH P-256 + HKDF-SHA256 + AES-256-GCM
-     * 重封装给本次 Windows 会话，同时用现有身份密钥签名防篡改（含 flags 标志位）。
-     *
-     * 返回格式（v2，总长约 200 字节）：
-     * [ver(1B)=0x02][flags(1B)][watchEphPub(65B)][gcmIv(12B)][ctAndTag(48B)][sigLen(1B)][ecdsaDerSig(70-72B)]
-     */
     fun unwrapAndRewrapDek(
         nonce: ByteArray,
         pcEphPubUncompressed: ByteArray,
         wrappedDek: ByteArray,
-        userConfirmed: Boolean
+        responseFlags: Byte
     ): ByteArray {
         require(nonce.size == 16) { "nonce must be 16 bytes" }
         require(pcEphPubUncompressed.size == 65 && pcEphPubUncompressed[0] == 0x04.toByte()) {
@@ -234,7 +212,6 @@ object WatchKeyVaultKeyManager {
         try {
             require(dek.size == 32) { "unwrapped DEK must be 32 bytes" }
 
-            // 1. 生成一次性临时 ECDH P-256 密钥对（纯内存）
             val ecGen = KeyPairGenerator.getInstance("EC")
             ecGen.initialize(ECGenParameterSpec("secp256r1"))
             val watchEphPair = ecGen.generateKeyPair()
@@ -244,7 +221,6 @@ object WatchKeyVaultKeyManager {
                 (watchEphPair.public as ECPublicKey).params
             )
 
-            // 2. 计算 ECDH 共享密钥并 HKDF-SHA256 派生 32B 重封装密钥
             val ka = KeyAgreement.getInstance("ECDH")
             ka.init(watchEphPair.private)
             ka.doPhase(pcPublicKey, true)
@@ -257,7 +233,6 @@ object WatchKeyVaultKeyManager {
                 length = 32
             )
 
-            // 3. AES-256-GCM 重封装 DEK
             val iv = ByteArray(12)
             SecureRandom().nextBytes(iv)
             val aad = REWRAP_INFO.toByteArray(Charsets.UTF_8) + nonce
@@ -269,23 +244,21 @@ object WatchKeyVaultKeyManager {
                 GCMParameterSpec(128, iv)
             )
             gcm.updateAAD(aad)
-            val ctAndTag = gcm.doFinal(dek) // 32B ct + 16B tag = 48B
+            val ctAndTag = gcm.doFinal(dek)
 
-            // 4. 用现有设备身份密钥对解包响应（含 flags）进行绑定签名
-            val flags: Byte = if (userConfirmed) FLAG_USER_CONFIRMED else 0x00
             val envelopeBlob = watchEphPub + iv + ctAndTag
             val signInput = VAULT_UNWRAP_SIGN_DOMAIN.toByteArray(Charsets.UTF_8) +
                 byteArrayOf(0x00) +
                 nonce +
                 sha256(pcEphPubUncompressed) +
-                byteArrayOf(flags) +
+                byteArrayOf(responseFlags) +
                 sha256(envelopeBlob)
             val sig = WatchKeyKeyManager.sign(signInput)
 
             val out = ByteArray(1 + 1 + envelopeBlob.size + 1 + sig.size)
             var pos = 0
             out[pos++] = 0x02
-            out[pos++] = flags
+            out[pos++] = responseFlags
             System.arraycopy(envelopeBlob, 0, out, pos, envelopeBlob.size)
             pos += envelopeBlob.size
             out[pos++] = (sig.size and 0xFF).toByte()

@@ -38,6 +38,7 @@ Name: "{commonappdata}\WatchKey"; Permissions: admins-full system-full
 
 [Files]
 Source: "WatchKeyManager\publish\WatchKeyManager.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "NativeService\build-x64\WatchKeyTray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NativeService\build-x64\WatchKeyService.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NativeService\build-x64\WatchKeyVaultCli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NativeService\build-x64\WatchKeyCredentialProvider.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -54,8 +55,9 @@ Filename: "icacls.exe"; Parameters: """{commonappdata}\WatchKey"" /inheritance:r
 Filename: "sc.exe"; Parameters: "create WatchKeyService binPath= ""\""{app}\WatchKeyService.exe\"""" start= auto depend= bthserv obj= LocalSystem DisplayName= ""WatchKey Native Bluetooth Auth Service"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "failure WatchKeyService reset= 86400 actions= restart/3000/restart/5000/restart/10000"; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start WatchKeyService"; Flags: runhidden waituntilterminated
-; Register elevated logon scheduled task for tray icon (bypasses UAC silent block on HKCU\Run)
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'WatchKeyManager' -ErrorAction SilentlyContinue; $act = New-ScheduledTaskAction -Execute '{app}\{#MyAppExeName}' -Argument '--minimized'; $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName 'WatchKeyManagerTray' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null"""; Flags: runhidden waituntilterminated; Tasks: autostart
+; Register lightweight C++ tray host (WatchKeyTray.exe, ~1.5 MB RAM)
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'WatchKeyManager' -ErrorAction SilentlyContinue; $act = New-ScheduledTaskAction -Execute '{app}\WatchKeyTray.exe'; $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName 'WatchKeyManagerTray' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null"""; Flags: runhidden waituntilterminated; Tasks: autostart
+Filename: "{app}\WatchKeyTray.exe"; Flags: nowait runhidden postinstall skipifsilent
 ; Launch WatchKey control panel on finish
 Filename: "{app}\{#MyAppExeName}"; Description: "立即打开 WatchKey"; Flags: nowait postinstall skipifsilent runascurrentuser
 
@@ -63,6 +65,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即打开 WatchKey"; Flags: 
 ; Safely unregister WatchKey Credential Provider (never touches built-in Windows providers) and remove service
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Unregister-ScheduledTask -TaskName 'WatchKeyManagerTray' -Confirm:$false -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'WatchKeyManager' -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Classes\CLSID\{{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}' -Recurse -Force -ErrorAction SilentlyContinue"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveWatchKeyCP"
 Filename: "taskkill.exe"; Parameters: "/F /IM WatchKeyManager.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillWatchKeyMgr"
+Filename: "taskkill.exe"; Parameters: "/F /IM WatchKeyTray.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillWatchKeyTray"
 Filename: "sc.exe"; Parameters: "stop WatchKeyService"; Flags: runhidden waituntilterminated; RunOnceId: "StopWatchKeySvc"
 Filename: "sc.exe"; Parameters: "delete WatchKeyService"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWatchKeySvc"
 

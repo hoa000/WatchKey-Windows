@@ -8,7 +8,10 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
+#include <winrt/Windows.Storage.Streams.h>
 
+#include "WatchKeyDeviceRegistry.h"
+#include "WatchKeyRfcommClient.h"
 #include "WatchKeyVaultOps.h"
 
 #include <algorithm>
@@ -19,13 +22,16 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace winrt;
 using namespace winrt::Windows::Devices::Bluetooth::Advertisement;
+using namespace winrt::Windows::Storage::Streams;
 
 namespace {
 
@@ -36,27 +42,6 @@ constexpr winrt::guid kBleServiceWinrtUuid{
 constexpr uint64_t kMaxLogBytes = 2ULL * 1024ULL * 1024ULL;
 constexpr DWORD kPipeIoTimeoutMs = 3000;
 
-struct ServiceConfig {
-    uint64_t watchBtAddr = 0;
-    int nearRssi = -62;
-    int preconnectRssi = -72;
-    int farRssi = -80;
-    int nearSamples = 2;
-    int farSamples = 4;
-    int farTimeoutSec = 10;
-    int lockGraceSec = 3;
-    int autoLockIdleSec = 15;
-    int postLockCooldownSec = 5;
-    int retryCooldownSec = 3;
-    int grantTtlSec = 15;
-    int maxRttMs = 2000;
-    bool autoLock = false;
-    bool autoSubmit = true;
-    std::wstring idPubPath = WATCHKEY_ID_PUB_PATH;
-    std::wstring vaultPath = WATCHKEY_VAULT_PATH;
-    std::wstring logPath = WATCHKEY_SERVICE_LOG;
-};
-
 struct ActiveGrant {
     bool valid = false;
     uint32_t sessionId = 0;
@@ -66,13 +51,37 @@ struct ActiveGrant {
     WatchKeyCredentialPayload cred{};
 };
 
-std::mutex g_cfgMutex;
-ServiceConfig g_cfg{};
-FILETIME g_lastConfigWriteTime{};
-bool g_hasConfigWriteTime = false;
+struct DeviceRuntime {
+    watchkey::registry::DeviceEntry cfg;
+    std::vector<uint8_t> idPubDer;
+    std::shared_ptr<watchkey::transport::ITransport> transport;
+
+    std::deque<int> rssiWindow;
+    int nearCount = 0;
+    int farCount = 0;
+    uint64_t lastSeenTickMs = 0;
+    uint64_t lastUnwrapAttemptTickMs = 0;
+    uint64_t lastPreconnectTickMs = 0;
+    uint64_t farPendingSinceTickMs = 0;
+    bool hasEverSeen = false;
+    bool isCharging = false;
+    int lastRawRssi = -127;
+    int lastSmoothedRssi = -127;
+    int64_t lastUnwrapRttMs = -1;
+    std::string lastEventText = "idle";
+};
+
+std::mutex g_stateMutex;
+watchkey::registry::GlobalSettings g_global{};
+std::vector<std::shared_ptr<DeviceRuntime>> g_devices;
+FILETIME g_lastRegistryWriteTime{};
+bool g_hasRegistryWriteTime = false;
+FILETIME g_lastIniWriteTime{};
+bool g_hasIniWriteTime = false;
 
 bool g_consoleMode = false;
 bool g_dryRunUnwrap = false;
+std::wstring g_registryPath = WATCHKEY_DEVICES_JSON_PATH;
 std::wstring g_configPath = WATCHKEY_CONFIG_PATH;
 
 SERVICE_STATUS g_serviceStatus{};
@@ -95,33 +104,11 @@ std::atomic<bool> g_preconnectInFlight{false};
 std::atomic<bool> g_configReloadRequested{false};
 std::atomic<bool> g_bleRestartRequested{false};
 uint64_t g_serviceStartTickMs = 0;
-
-std::mutex g_bleMutex;
-std::deque<int> g_rssiWindow;
-int g_nearCount = 0;
-int g_farCount = 0;
-uint64_t g_lastSeenTickMs = 0;
-uint64_t g_lastUnwrapAttemptTickMs = 0;
-uint64_t g_lastPreconnectTickMs = 0;
 uint64_t g_lockedSinceTickMs = 0;
-uint64_t g_farPendingSinceTickMs = 0;
 uint64_t g_lastAutoLockTickMs = 0;
-bool g_hasEverSeenWatch = false;
-int g_lastRawRssi = -127;
-int g_lastSmoothedRssi = -127;
 int g_bleWatcherStatus = -1;
-int64_t g_lastUnwrapRttMs = -1;
-std::string g_lastEventText = "service_started";
+std::string g_lastGlobalEvent = "service_started";
 uint64_t g_lastStatusWriteTickMs = 0;
-
-std::mutex g_cryptoMutex;
-std::vector<uint8_t> g_identityPubDer;
-std::shared_ptr<watchkey::rfcomm::RfcommClient> g_rfcommClient;
-
-ServiceConfig GetConfigSnapshot() {
-    std::lock_guard<std::mutex> lk(g_cfgMutex);
-    return g_cfg;
-}
 
 bool CreateRestrictedSecurityAttributes(const wchar_t* sddl, SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& sd) {
     sd = nullptr;
@@ -139,9 +126,11 @@ void EnsureSecureDataDir() {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (CreateRestrictedSecurityAttributes(WATCHKEY_DIR_SDDL, sa, sd)) {
         CreateDirectoryW(WATCHKEY_DATA_DIR, &sa);
+        CreateDirectoryW(WATCHKEY_DEVICES_DIR, &sa);
         LocalFree(sd);
     } else {
         CreateDirectoryW(WATCHKEY_DATA_DIR, nullptr);
+        CreateDirectoryW(WATCHKEY_DEVICES_DIR, nullptr);
     }
 }
 
@@ -162,9 +151,9 @@ void RotateLogIfNeededLocked(const std::wstring& logPath) {
 void LogMsg(const wchar_t* fmt, ...) {
     std::wstring logPath = WATCHKEY_SERVICE_LOG;
     {
-        std::lock_guard<std::mutex> clk(g_cfgMutex);
-        if (!g_cfg.logPath.empty()) {
-            logPath = g_cfg.logPath;
+        std::lock_guard<std::mutex> slk(g_stateMutex);
+        if (!g_global.logPath.empty()) {
+            logPath = g_global.logPath;
         }
     }
 
@@ -227,11 +216,11 @@ void ClearActiveGrant(const wchar_t* reason) {
 std::string EscapeJsonString(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
+    for (unsigned char c : s) {
+        if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
-        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
     }
     return out;
 }
@@ -243,22 +232,48 @@ void WriteStatusJson(bool force = false) {
     }
     g_lastStatusWriteTickMs = now;
 
-    int rawRssi = -127;
-    int smoothedRssi = -127;
-    int64_t seenAgeMs = -1;
+    int primaryRaw = -127;
+    int primarySmoothed = -127;
+    int64_t primarySeenAge = -1;
+    int64_t primaryRtt = -1;
     int bleStatus = -1;
-    int64_t lastRtt = -1;
     std::string lastEv;
+    std::ostringstream devsJson;
+
     {
-        std::lock_guard<std::mutex> lock(g_bleMutex);
-        rawRssi = g_lastRawRssi;
-        smoothedRssi = g_lastSmoothedRssi;
-        if (g_hasEverSeenWatch && g_lastSeenTickMs > 0 && now >= g_lastSeenTickMs) {
-            seenAgeMs = static_cast<int64_t>(now - g_lastSeenTickMs);
-        }
+        std::lock_guard<std::mutex> lk(g_stateMutex);
         bleStatus = g_bleWatcherStatus;
-        lastRtt = g_lastUnwrapRttMs;
-        lastEv = g_lastEventText;
+        lastEv = g_lastGlobalEvent;
+
+        devsJson << "[";
+        bool pickedPrimary = false;
+        for (size_t i = 0; i < g_devices.size(); ++i) {
+            const auto& d = g_devices[i];
+            int64_t age = (d->hasEverSeen && d->lastSeenTickMs > 0 && now >= d->lastSeenTickMs)
+                ? static_cast<int64_t>(now - d->lastSeenTickMs) : -1;
+
+            if (!pickedPrimary || (age >= 0 && age < 15000 && (primarySeenAge < 0 || primarySeenAge >= 15000))) {
+                primaryRaw = d->lastRawRssi;
+                primarySmoothed = d->lastSmoothedRssi;
+                primarySeenAge = age;
+                primaryRtt = d->lastUnwrapRttMs;
+                pickedPrimary = true;
+            }
+
+            if (i > 0) devsJson << ",";
+            devsJson << "{\"device_id\":\"" << EscapeJsonString(d->cfg.deviceId)
+                     << "\",\"name\":\"" << EscapeJsonString(d->cfg.name)
+                     << "\",\"device_type\":\"" << EscapeJsonString(d->cfg.deviceType)
+                     << "\",\"enabled\":" << (d->cfg.enabled ? "true" : "false")
+                     << ",\"priority\":" << d->cfg.priority
+                     << ",\"raw_rssi\":" << d->lastRawRssi
+                     << ",\"smoothed_rssi\":" << d->lastSmoothedRssi
+                     << ",\"last_seen_age_ms\":" << age
+                     << ",\"charging\":" << (d->isCharging ? "true" : "false")
+                     << ",\"last_unwrap_rtt_ms\":" << d->lastUnwrapRttMs
+                     << ",\"last_event\":\"" << EscapeJsonString(d->lastEventText) << "\"}";
+        }
+        devsJson << "]";
     }
 
     bool hasGrant = HasActiveValidGrant();
@@ -271,30 +286,26 @@ void WriteStatusJson(bool force = false) {
     std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u",
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
-    char json[1024];
-    std::snprintf(
-        json, sizeof(json),
-        "{\"updated_at\":\"%s\",\"pid\":%lu,\"session_id\":%u,\"session_locked\":%s,"
-        "\"ble_status\":%d,\"raw_rssi\":%d,\"smoothed_rssi\":%d,\"last_seen_age_ms\":%lld,"
-        "\"has_active_grant\":%s,\"last_unwrap_rtt_ms\":%lld,\"last_event\":\"%s\"}\n",
-        ts,
-        static_cast<unsigned long>(GetCurrentProcessId()),
-        sid,
-        locked ? "true" : "false",
-        bleStatus,
-        rawRssi,
-        smoothedRssi,
-        static_cast<long long>(seenAgeMs),
-        hasGrant ? "true" : "false",
-        static_cast<long long>(lastRtt),
-        EscapeJsonString(lastEv).c_str()
-    );
+    std::ostringstream os;
+    os << "{\"updated_at\":\"" << ts
+       << "\",\"pid\":" << static_cast<unsigned long>(GetCurrentProcessId())
+       << ",\"session_id\":" << sid
+       << ",\"session_locked\":" << (locked ? "true" : "false")
+       << ",\"ble_status\":" << bleStatus
+       << ",\"raw_rssi\":" << primaryRaw
+       << ",\"smoothed_rssi\":" << primarySmoothed
+       << ",\"last_seen_age_ms\":" << primarySeenAge
+       << ",\"has_active_grant\":" << (hasGrant ? "true" : "false")
+       << ",\"last_unwrap_rtt_ms\":" << primaryRtt
+       << ",\"last_event\":\"" << EscapeJsonString(lastEv)
+       << "\",\"devices\":" << devsJson.str() << "}\n";
 
+    std::string payload = os.str();
     EnsureSecureDataDir();
     std::wstring tmpPath = std::wstring(WATCHKEY_STATUS_PATH) + L".tmp";
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, tmpPath.c_str(), L"wb") == 0 && fp != nullptr) {
-        std::fwrite(json, 1, std::strlen(json), fp);
+        std::fwrite(payload.data(), 1, payload.size(), fp);
         fclose(fp);
         MoveFileExW(tmpPath.c_str(), WATCHKEY_STATUS_PATH, MOVEFILE_REPLACE_EXISTING);
     }
@@ -308,7 +319,6 @@ bool QueryConsoleSessionLockState(uint32_t& outSessionId, bool& outLocked) {
         return false;
     }
 
-    // Check if the active console session has no logged-on user (cold-boot LogonUI screen).
     LPWSTR userBuf = nullptr;
     DWORD userBytes = 0;
     if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSUserName, &userBuf, &userBytes) && userBuf) {
@@ -360,9 +370,39 @@ bool QueryConsoleSessionLockState(uint32_t& outSessionId, bool& outLocked) {
 
 bool QueryConsoleSessionIdleMs(uint32_t sid, uint64_t& outIdleMs) {
     outIdleMs = 0;
-    if (sid == 0xFFFFFFFF) {
-        return false;
+    if (sid == 0xFFFFFFFF) return false;
+
+    // 1. Prefer accurate interactive desktop GetLastInputInfo telemetry written by WatchKeyManager tray.
+    try {
+        auto bytes = watchkey::crypto::ReadFileBytes(WATCHKEY_USER_INPUT_PATH);
+        std::string txt(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        auto extractU64 = [&](const char* key, uint64_t& val) -> bool {
+            std::string needle = std::string("\"") + key + "\":";
+            size_t pos = txt.find(needle);
+            if (pos == std::string::npos) return false;
+            pos += needle.size();
+            while (pos < txt.size() && (txt[pos] == ' ' || txt[pos] == '\t')) ++pos;
+            size_t end = pos;
+            while (end < txt.size() && txt[end] >= '0' && txt[end] <= '9') ++end;
+            if (end == pos) return false;
+            val = std::stoull(txt.substr(pos, end - pos));
+            return true;
+        };
+        uint64_t fileSid = 0, fileIdleMs = 0, fileTickMs = 0;
+        if (extractU64("session_id", fileSid) &&
+            extractU64("idle_ms", fileIdleMs) &&
+            extractU64("tick_ms", fileTickMs) &&
+            fileSid == sid) {
+            uint64_t now = GetTickCount64();
+            if (now >= fileTickMs && (now - fileTickMs) <= 15000ULL) {
+                outIdleMs = fileIdleMs + (now - fileTickMs);
+                return true;
+            }
+        }
+    } catch (...) {
     }
+
+    // 2. Fallback to WTSSessionInfo if tray process is not running.
     LPWSTR buf = nullptr;
     DWORD bytes = 0;
     if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSSessionInfo, &buf, &bytes) || !buf) {
@@ -383,11 +423,13 @@ bool QueryConsoleSessionIdleMs(uint32_t sid, uint64_t& outIdleMs) {
 }
 
 void TriggerActiveSessionLock() {
-    ServiceConfig cfg = GetConfigSnapshot();
-    uint64_t now = GetTickCount64();
-    if (now - g_lastAutoLockTickMs < 15000) {
-        return;
+    int idleSec = 15;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        idleSec = g_global.autoLockIdleSec;
     }
+    uint64_t now = GetTickCount64();
+    if (now - g_lastAutoLockTickMs < 15000) return;
 
     DWORD sid = WTSGetActiveConsoleSessionId();
     if (sid == 0xFFFFFFFF) {
@@ -395,18 +437,14 @@ void TriggerActiveSessionLock() {
         return;
     }
 
-    // Idle guard: do not auto-lock while the user is actively using keyboard/mouse
-    // (e.g. watch removed on desk for charging or ADB debugging).
-    if (cfg.autoLockIdleSec > 0) {
+    if (idleSec > 0) {
         uint64_t idleMs = 0;
-        if (QueryConsoleSessionIdleMs(sid, idleMs) &&
-            idleMs < static_cast<uint64_t>(cfg.autoLockIdleSec) * 1000ULL) {
+        if (QueryConsoleSessionIdleMs(sid, idleMs) && idleMs < static_cast<uint64_t>(idleSec) * 1000ULL) {
             return;
         }
     }
 
     g_lastAutoLockTickMs = now;
-
     if (g_consoleMode) {
         LogMsg(L"Auto-lock triggered (console mode)");
         LockWorkStation();
@@ -454,102 +492,115 @@ bool GetFileLastWriteTime(const std::wstring& path, FILETIME& outFt) {
     return true;
 }
 
-bool LoadConfig(const std::wstring& path, bool isReload) {
-    auto readStr = [&](const wchar_t* key, const std::wstring& defVal) -> std::wstring {
-        wchar_t buf[512]{};
-        GetPrivateProfileStringW(L"WatchKey", key, defVal.c_str(), buf, static_cast<DWORD>(std::size(buf)), path.c_str());
-        return buf;
-    };
-    auto readInt = [&](const wchar_t* key, int defVal) -> int {
-        return static_cast<int>(GetPrivateProfileIntW(L"WatchKey", key, defVal, path.c_str()));
-    };
-
-    ServiceConfig next{};
-    std::wstring addrStr = readStr(L"watch_bt_addr", L"");
-    if (!addrStr.empty()) {
+std::shared_ptr<watchkey::transport::ITransport> CreateDeviceTransport(const watchkey::registry::DeviceEntry& d) {
+    if (d.transport == "rfcomm" && !d.address.empty()) {
         try {
-            next.watchBtAddr = watchkey::vault::ParseBtAddr(addrStr);
+            uint64_t btAddr = watchkey::vault::ParseBtAddr(watchkey::crypto::Utf8ToWide(d.address));
+            return std::make_shared<watchkey::rfcomm::RfcommClient>(btAddr);
         } catch (...) {
-            next.watchBtAddr = 0;
+            return nullptr;
         }
     }
+    // Future: "ble_gatt" (iOS / Apple Watch) and "lan_tls"
+    return nullptr;
+}
 
-    next.nearRssi = readInt(L"near_rssi", -62);
-    next.preconnectRssi = next.nearRssi - 10;
-    next.farRssi = readInt(L"far_rssi", -80);
-    next.nearSamples = std::max(1, readInt(L"near_samples", 2));
-    next.farSamples = std::max(1, readInt(L"far_samples", 4));
-    next.farTimeoutSec = std::max(3, readInt(L"far_timeout_sec", 10));
-    next.lockGraceSec = std::max(0, readInt(L"lock_grace_sec", 3));
-    next.autoLockIdleSec = std::max(0, readInt(L"auto_lock_idle_sec", 15));
-    next.postLockCooldownSec = std::max(0, readInt(L"post_lock_cooldown_sec", 5));
-    next.retryCooldownSec = std::max(1, readInt(L"retry_cooldown_sec", 3));
-    next.grantTtlSec = std::max(5, readInt(L"grant_ttl_sec", 15));
-    next.maxRttMs = std::max(500, readInt(L"max_rtt_ms", 2000));
-    next.autoLock = readInt(L"auto_lock", 0) != 0;
-    next.autoSubmit = readInt(L"auto_submit", 1) != 0;
-    next.idPubPath = readStr(L"id_pub_path", WATCHKEY_ID_PUB_PATH);
-    next.vaultPath = readStr(L"vault_path", WATCHKEY_VAULT_PATH);
+void LoadOrReloadRegistry(bool isReload) {
+    EnsureSecureDataDir();
+    watchkey::registry::DeviceRegistry reg;
+    try {
+        reg = watchkey::registry::LoadOrMigrateRegistry(g_registryPath, g_configPath);
+    } catch (std::exception const& ex) {
+        std::string m = ex.what();
+        std::wstring wm(m.begin(), m.end());
+        LogMsg(L"ERROR: failed to load device registry: %ls", wm.c_str());
+        return;
+    }
 
-    uint64_t prevAddr = 0;
-    std::wstring prevIdPubPath;
+    FILETIME ftReg{}, ftIni{};
+    if (GetFileLastWriteTime(g_registryPath, ftReg)) {
+        g_lastRegistryWriteTime = ftReg;
+        g_hasRegistryWriteTime = true;
+    }
+    if (GetFileLastWriteTime(g_configPath, ftIni)) {
+        g_lastIniWriteTime = ftIni;
+        g_hasIniWriteTime = true;
+    }
+
+    std::vector<std::shared_ptr<DeviceRuntime>> nextList;
+    nextList.reserve(reg.devices.size());
+
+    std::vector<std::shared_ptr<watchkey::transport::ITransport>> transportsToClose;
     {
-        std::lock_guard<std::mutex> lk(g_cfgMutex);
-        prevAddr = g_cfg.watchBtAddr;
-        prevIdPubPath = g_cfg.idPubPath;
-        g_cfg = next;
-    }
-
-    FILETIME ft{};
-    if (GetFileLastWriteTime(path, ft)) {
-        g_lastConfigWriteTime = ft;
-        g_hasConfigWriteTime = true;
-    }
-
-    if (isReload) {
-        if (next.watchBtAddr != prevAddr) {
-            std::shared_ptr<watchkey::rfcomm::RfcommClient> oldClient;
-            {
-                std::lock_guard<std::mutex> clk(g_cryptoMutex);
-                oldClient = g_rfcommClient;
-                g_rfcommClient = (next.watchBtAddr != 0)
-                    ? std::make_shared<watchkey::rfcomm::RfcommClient>(next.watchBtAddr)
-                    : nullptr;
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        for (const auto& entry : reg.devices) {
+            std::shared_ptr<DeviceRuntime> existing;
+            for (const auto& old : g_devices) {
+                if (old->cfg.deviceId == entry.deviceId) {
+                    existing = old;
+                    break;
+                }
             }
-            if (oldClient) {
-                oldClient->CloseAll();
+
+            auto rt = existing ? existing : std::make_shared<DeviceRuntime>();
+            bool transportChanged = (!existing) ||
+                (existing->cfg.transport != entry.transport) ||
+                (existing->cfg.address != entry.address);
+            bool pubChanged = (!existing) || (existing->cfg.idPubFile != entry.idPubFile) || rt->idPubDer.empty();
+
+            rt->cfg = entry;
+            if (pubChanged && !entry.idPubFile.empty()) {
+                try {
+                    auto pubPath = watchkey::registry::ResolveDataFilePath(entry.idPubFile);
+                    rt->idPubDer = watchkey::crypto::ReadFileBytes(pubPath);
+                } catch (std::exception const& ex) {
+                    std::string m = ex.what();
+                    std::wstring wm(m.begin(), m.end());
+                    LogMsg(L"WARN: device %ls failed to load id_pub: %ls",
+                           watchkey::crypto::Utf8ToWide(entry.deviceId).c_str(), wm.c_str());
+                }
+            }
+            if (transportChanged) {
+                if (rt->transport) transportsToClose.push_back(rt->transport);
+                rt->transport = CreateDeviceTransport(entry);
+            }
+            nextList.push_back(std::move(rt));
+        }
+
+        // Close transports for removed devices
+        for (const auto& old : g_devices) {
+            bool stillExists = false;
+            for (const auto& n : nextList) {
+                if (n->cfg.deviceId == old->cfg.deviceId) { stillExists = true; break; }
+            }
+            if (!stillExists && old->transport) {
+                transportsToClose.push_back(old->transport);
             }
         }
-        if (next.idPubPath != prevIdPubPath) {
-            try {
-                auto idPub = watchkey::crypto::ReadFileBytes(next.idPubPath);
-                std::lock_guard<std::mutex> clk(g_cryptoMutex);
-                g_identityPubDer = std::move(idPub);
-            } catch (std::exception const& ex) {
-                std::string m = ex.what();
-                std::wstring wm(m.begin(), m.end());
-                LogMsg(L"Config reload: failed to reload identity pubkey %ls: %ls", next.idPubPath.c_str(), wm.c_str());
-            }
-        }
-        LogMsg(L"Config hot-reloaded: near=%d pre=%d far=%d autoLock=%d idleSec=%d autoSubmit=%d postLock=%ds maxRtt=%dms",
-               next.nearRssi, next.preconnectRssi, next.farRssi,
-               next.autoLock ? 1 : 0, next.autoLockIdleSec, next.autoSubmit ? 1 : 0,
-               next.postLockCooldownSec, next.maxRttMs);
+
+        g_global = reg.global;
+        g_devices = std::move(nextList);
     }
-    return true;
+
+    for (auto& t : transportsToClose) {
+        if (t) t->CloseAll();
+    }
+
+    LogMsg(L"Registry %ls: %zu device(s), autoLock=%d idleSec=%d autoSubmit=%d",
+           isReload ? L"hot-reloaded" : L"loaded",
+           reg.devices.size(),
+           reg.global.autoLock ? 1 : 0,
+           reg.global.autoLockIdleSec,
+           reg.global.autoSubmit ? 1 : 0);
 }
 
 bool VerifyPipeClientIsSystemLogonUI(HANDLE pipe, ULONG& outClientSessionId) {
     outClientSessionId = 0xFFFFFFFF;
     ULONG clientPid = 0;
-    if (!GetNamedPipeClientProcessId(pipe, &clientPid) || clientPid == 0) {
-        return false;
-    }
+    if (!GetNamedPipeClientProcessId(pipe, &clientPid) || clientPid == 0) return false;
 
     DWORD clientSid = 0;
-    if (!ProcessIdToSessionId(clientPid, &clientSid)) {
-        return false;
-    }
+    if (!ProcessIdToSessionId(clientPid, &clientSid)) return false;
     outClientSessionId = clientSid;
 
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientPid);
@@ -568,9 +619,7 @@ bool VerifyPipeClientIsSystemLogonUI(HANDLE pipe, ULONG& outClientSessionId) {
     wchar_t imagePath[MAX_PATH]{};
     DWORD pathLen = MAX_PATH;
     if (expectedPath[0] != L'\0' && QueryFullProcessImageNameW(hProc, 0, imagePath, &pathLen)) {
-        if (_wcsicmp(imagePath, expectedPath) == 0) {
-            isLogonUI = true;
-        }
+        if (_wcsicmp(imagePath, expectedPath) == 0) isLogonUI = true;
     }
 
     HANDLE hToken = nullptr;
@@ -609,11 +658,7 @@ bool ReadExactOverlapped(HANDLE h, void* buf, DWORD len, DWORD timeoutMs = kPipe
         DWORD n = 0;
         BOOL ok = ReadFile(h, p + total, len - total, &n, &ov);
         if (!ok) {
-            DWORD gle = GetLastError();
-            if (gle != ERROR_IO_PENDING) {
-                CloseHandle(hEvent);
-                return false;
-            }
+            if (GetLastError() != ERROR_IO_PENDING) { CloseHandle(hEvent); return false; }
             HANDLE waits[2] = {g_stopEvent, hEvent};
             DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
             if (w != WAIT_OBJECT_0 + 1) {
@@ -623,15 +668,9 @@ bool ReadExactOverlapped(HANDLE h, void* buf, DWORD len, DWORD timeoutMs = kPipe
                 CloseHandle(hEvent);
                 return false;
             }
-            if (!GetOverlappedResult(h, &ov, &n, FALSE)) {
-                CloseHandle(hEvent);
-                return false;
-            }
+            if (!GetOverlappedResult(h, &ov, &n, FALSE)) { CloseHandle(hEvent); return false; }
         }
-        if (n == 0) {
-            CloseHandle(hEvent);
-            return false;
-        }
+        if (n == 0) { CloseHandle(hEvent); return false; }
         total += n;
     }
     CloseHandle(hEvent);
@@ -651,11 +690,7 @@ bool WriteExactOverlapped(HANDLE h, const void* buf, DWORD len, DWORD timeoutMs 
         DWORD n = 0;
         BOOL ok = WriteFile(h, p + total, len - total, &n, &ov);
         if (!ok) {
-            DWORD gle = GetLastError();
-            if (gle != ERROR_IO_PENDING) {
-                CloseHandle(hEvent);
-                return false;
-            }
+            if (GetLastError() != ERROR_IO_PENDING) { CloseHandle(hEvent); return false; }
             HANDLE waits[2] = {g_stopEvent, hEvent};
             DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
             if (w != WAIT_OBJECT_0 + 1) {
@@ -665,15 +700,9 @@ bool WriteExactOverlapped(HANDLE h, const void* buf, DWORD len, DWORD timeoutMs 
                 CloseHandle(hEvent);
                 return false;
             }
-            if (!GetOverlappedResult(h, &ov, &n, FALSE)) {
-                CloseHandle(hEvent);
-                return false;
-            }
+            if (!GetOverlappedResult(h, &ov, &n, FALSE)) { CloseHandle(hEvent); return false; }
         }
-        if (n == 0) {
-            CloseHandle(hEvent);
-            return false;
-        }
+        if (n == 0) { CloseHandle(hEvent); return false; }
         total += n;
     }
     FlushFileBuffers(h);
@@ -681,8 +710,8 @@ bool WriteExactOverlapped(HANDLE h, const void* buf, DWORD len, DWORD timeoutMs 
     return true;
 }
 
-void TriggerPreconnectAsync();
-void TriggerUnwrapAsync(int triggerRssi);
+void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev);
+void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRssi);
 
 void NotifyLogonUiActive(uint32_t sessionId) {
     g_activeSessionId.store(sessionId);
@@ -691,44 +720,40 @@ void NotifyLogonUiActive(uint32_t sessionId) {
         LogMsg(L"LogonUI pipe query detected active lock/logon screen (session=%lu)", sessionId);
     }
 
-    if (HasActiveValidGrant() || g_unwrapInFlight.load()) {
-        return;
-    }
-
-    ServiceConfig cfg = GetConfigSnapshot();
-    if (cfg.watchBtAddr == 0) {
-        return;
-    }
+    if (HasActiveValidGrant() || g_unwrapInFlight.load()) return;
 
     uint64_t now = GetTickCount64();
     bool inColdBootWindow = (g_serviceStartTickMs > 0) && ((now - g_serviceStartTickMs) <= 45000ULL);
-    bool shouldPreconnect = false;
-    bool shouldUnwrap = false;
+    std::shared_ptr<DeviceRuntime> unwrapDev;
+    std::shared_ptr<DeviceRuntime> preDev;
     int rssiForLog = -127;
 
     {
-        std::lock_guard<std::mutex> lk(g_bleMutex);
-        bool cooldownPassed = (now - g_lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(cfg.retryCooldownSec) * 1000ULL;
-        bool seenRecently = g_hasEverSeenWatch && (now >= g_lastSeenTickMs) && ((now - g_lastSeenTickMs) <= 5000ULL);
-
-        if (seenRecently && g_lastSmoothedRssi >= cfg.nearRssi && cooldownPassed) {
-            uint64_t postLockMs = static_cast<uint64_t>(cfg.postLockCooldownSec) * 1000ULL;
-            uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
-            if (inColdBootWindow || lockedAgeMs >= postLockMs) {
-                g_lastUnwrapAttemptTickMs = now;
-                rssiForLog = g_lastSmoothedRssi;
-                shouldUnwrap = true;
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        for (const auto& d : g_devices) {
+            if (!d->cfg.enabled || !d->transport || d->idPubDer.empty()) continue;
+            bool cooldownPassed = (now - d->lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(g_global.retryCooldownSec) * 1000ULL;
+            bool seenRecently = d->hasEverSeen && (now >= d->lastSeenTickMs) && ((now - d->lastSeenTickMs) <= 5000ULL);
+            if (seenRecently && d->lastSmoothedRssi >= d->cfg.nearRssi && cooldownPassed) {
+                uint64_t postLockMs = static_cast<uint64_t>(g_global.postLockCooldownSec) * 1000ULL;
+                uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
+                if (inColdBootWindow || lockedAgeMs >= postLockMs) {
+                    d->lastUnwrapAttemptTickMs = now;
+                    rssiForLog = d->lastSmoothedRssi;
+                    unwrapDev = d;
+                    break;
+                }
+            } else if (!preDev && inColdBootWindow && (now - d->lastPreconnectTickMs) >= 4000ULL) {
+                d->lastPreconnectTickMs = now;
+                preDev = d;
             }
-        } else if (inColdBootWindow && (now - g_lastPreconnectTickMs) >= 4000ULL) {
-            g_lastPreconnectTickMs = now;
-            shouldPreconnect = true;
         }
     }
 
-    if (shouldUnwrap) {
-        TriggerUnwrapAsync(rssiForLog);
-    } else if (shouldPreconnect) {
-        TriggerPreconnectAsync();
+    if (unwrapDev) {
+        TriggerUnwrapAsync(unwrapDev, rssiForLog);
+    } else if (preDev) {
+        TriggerPreconnectAsync(preDev);
     }
 }
 
@@ -838,26 +863,15 @@ DWORD WINAPI CpPipeThread(LPVOID) {
     return 0;
 }
 
-struct BgTaskGuard {
-    BgTaskGuard() { ++g_bgTaskCount; }
-    ~BgTaskGuard() { --g_bgTaskCount; }
-};
-
-void TriggerPreconnectAsync() {
-    if (g_stopping.load()) return;
-
-    std::shared_ptr<watchkey::rfcomm::RfcommClient> client;
-    {
-        std::lock_guard<std::mutex> lk(g_cryptoMutex);
-        client = g_rfcommClient;
-    }
-    if (!client) return;
-
+void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev) {
+    if (g_stopping.load() || !dev || !dev->transport) return;
     bool expected = false;
     if (!g_preconnectInFlight.compare_exchange_strong(expected, true)) return;
 
+    auto transport = dev->transport;
+    std::string devId = dev->cfg.deviceId;
     ++g_bgTaskCount;
-    std::thread([client = std::move(client)]() {
+    std::thread([transport = std::move(transport), devId = std::move(devId)]() {
         struct ReleaseCount {
             ~ReleaseCount() {
                 g_preconnectInFlight.store(false);
@@ -868,32 +882,33 @@ void TriggerPreconnectAsync() {
         if (g_stopping.load()) return;
         try {
             init_apartment(apartment_type::multi_threaded);
-            bool ok = client->Preconnect();
-            LogMsg(L"RFCOMM Preconnect %ls", ok ? L"OK" : L"failed");
+            bool ok = transport->Preconnect();
+            LogMsg(L"Transport Preconnect [%ls] %ls",
+                   watchkey::crypto::Utf8ToWide(devId).c_str(), ok ? L"OK" : L"failed");
             uninit_apartment();
         } catch (...) {
         }
     }).detach();
 }
 
-void TriggerUnwrapAsync(int triggerRssi) {
-    if (g_stopping.load()) return;
-
-    std::shared_ptr<watchkey::rfcomm::RfcommClient> client;
-    std::vector<uint8_t> idPubCopy;
-    {
-        std::lock_guard<std::mutex> lk(g_cryptoMutex);
-        client = g_rfcommClient;
-        idPubCopy = g_identityPubDer;
-    }
-    if (!client || idPubCopy.empty()) return;
-
+void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRssi) {
+    if (g_stopping.load() || !dev || !dev->transport || dev->idPubDer.empty()) return;
     bool expected = false;
     if (!g_unwrapInFlight.compare_exchange_strong(expected, true)) return;
 
-    ServiceConfig cfg = GetConfigSnapshot();
+    watchkey::registry::GlobalSettings globalSnap;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        globalSnap = g_global;
+    }
+
+    auto transport = dev->transport;
+    auto idPubCopy = dev->idPubDer;
+    auto devCfg = dev->cfg;
+
     ++g_bgTaskCount;
-    std::thread([triggerRssi, cfg = std::move(cfg), client = std::move(client), idPub = std::move(idPubCopy)]() {
+    std::thread([dev, triggerRssi, globalSnap = std::move(globalSnap), devCfg = std::move(devCfg),
+                 transport = std::move(transport), idPub = std::move(idPubCopy)]() {
         struct ReleaseCount {
             ~ReleaseCount() {
                 g_unwrapInFlight.store(false);
@@ -904,16 +919,26 @@ void TriggerUnwrapAsync(int triggerRssi) {
         if (g_stopping.load()) return;
         try {
             init_apartment(apartment_type::multi_threaded);
-            LogMsg(L"Starting watch RFCOMM UNWRAP (smoothedRssi=%d dBm, locked=%d)...",
-                   triggerRssi, g_sessionLocked.load() ? 1 : 0);
+            LogMsg(L"Starting UNWRAP via [%ls/%ls] (smoothedRssi=%d dBm, policy=%ls)...",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
+                   watchkey::crypto::Utf8ToWide(devCfg.name).c_str(),
+                   triggerRssi,
+                   watchkey::crypto::Utf8ToWide(devCfg.unlockPolicy).c_str());
+
+            watchkey::vault::UnwrapPolicyLimits policy;
+            policy.unlockPolicy = devCfg.unlockPolicy;
+            policy.maxRttMsSilent = globalSnap.maxRttMsSilent;
+            policy.maxRttMsConfirmed = globalSnap.maxRttMsConfirmed;
+            policy.maxRttMsBiometric = globalSnap.maxRttMsBiometric;
 
             watchkey::vault::UnwrapResult res;
-            watchkey::vault::UnwrapCredentialWithWatch(
-                *client,
+            watchkey::vault::UnwrapCredentialWithDevice(
+                *transport,
                 idPub,
-                cfg.vaultPath,
-                cfg.maxRttMs,
-                res
+                globalSnap.vaultPath,
+                policy,
+                res,
+                globalSnap.pcKeyPath
             );
 
             if (g_stopping.load()) {
@@ -923,24 +948,24 @@ void TriggerUnwrapAsync(int triggerRssi) {
 
             uint32_t sid = g_activeSessionId.load();
             if (!g_sessionLocked.load() && !g_dryRunUnwrap) {
-                LogMsg(L"UNWRAP succeeded (connect=%lldms rtt=%lldms pre=%d) but session already unlocked; discarding",
+                LogMsg(L"UNWRAP succeeded [%ls] (connect=%lldms rtt=%lldms pre=%d) but session already unlocked; discarding",
+                       watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
                        res.connectMs, res.rttMs, res.reusedPreconnect ? 1 : 0);
             } else {
                 EnterCriticalSection(&g_grantLock);
                 WipeGrantLocked();
                 g_grant.valid = true;
                 g_grant.sessionId = sid;
-                g_grant.autoSubmit = cfg.autoSubmit ? 1u : 0u;
+                g_grant.autoSubmit = globalSnap.autoSubmit ? 1u : 0u;
                 g_grant.grantId = g_nextGrantId++;
-                g_grant.expiresTickMs = GetTickCount64() + static_cast<uint64_t>(cfg.grantTtlSec) * 1000ULL;
+                g_grant.expiresTickMs = GetTickCount64() + static_cast<uint64_t>(globalSnap.grantTtlSec) * 1000ULL;
                 std::memcpy(&g_grant.cred, &res.cred, sizeof(WatchKeyCredentialPayload));
                 uint64_t gid = g_grant.grantId;
-                if (g_grantReadyEvent) {
-                    SetEvent(g_grantReadyEvent);
-                }
+                if (g_grantReadyEvent) SetEvent(g_grantReadyEvent);
                 LeaveCriticalSection(&g_grantLock);
 
-                LogMsg(L"GRANT ISSUED! grantId=%llu session=%lu user=%ls\\%ls connect=%lldms rtt=%lldms pre=%d ttl=%ds",
+                LogMsg(L"GRANT ISSUED via [%ls]! grantId=%llu session=%lu user=%ls\\%ls connect=%lldms rtt=%lldms pre=%d conf=%d bio=%d",
+                       watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
                        static_cast<unsigned long long>(gid),
                        sid,
                        res.cred.domain,
@@ -948,11 +973,13 @@ void TriggerUnwrapAsync(int triggerRssi) {
                        res.connectMs,
                        res.rttMs,
                        res.reusedPreconnect ? 1 : 0,
-                       cfg.grantTtlSec);
+                       res.userConfirmed ? 1 : 0,
+                       res.biometricConfirmed ? 1 : 0);
                 {
-                    std::lock_guard<std::mutex> lk(g_bleMutex);
-                    g_lastUnwrapRttMs = res.rttMs;
-                    g_lastEventText = "grant_issued";
+                    std::lock_guard<std::mutex> lk(g_stateMutex);
+                    dev->lastUnwrapRttMs = res.rttMs;
+                    dev->lastEventText = "grant_issued";
+                    g_lastGlobalEvent = "grant_issued:" + devCfg.deviceId;
                 }
                 WriteStatusJson(true);
             }
@@ -960,97 +987,158 @@ void TriggerUnwrapAsync(int triggerRssi) {
         } catch (std::exception const& ex) {
             std::string msg = ex.what();
             {
-                std::lock_guard<std::mutex> lk(g_bleMutex);
-                g_lastEventText = "unwrap_failed: " + msg;
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                dev->lastEventText = "unwrap_failed: " + msg;
+                g_lastGlobalEvent = "unwrap_failed:" + devCfg.deviceId + ":" + msg;
             }
             WriteStatusJson(true);
             std::wstring wmsg(msg.begin(), msg.end());
-            LogMsg(L"UNWRAP failed: %ls (retry cooldown %ds)", wmsg.c_str(), cfg.retryCooldownSec);
+            LogMsg(L"UNWRAP failed [%ls]: %ls (retry cooldown %ds)",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
+                   wmsg.c_str(), globalSnap.retryCooldownSec);
         } catch (...) {
-            LogMsg(L"UNWRAP failed: unknown exception");
+            LogMsg(L"UNWRAP failed [%ls]: unknown exception",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str());
         }
     }).detach();
 }
 
-void HandleBleRssiSample(int rssi) {
+void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uint8_t bleFlags) {
     if (g_stopping.load()) return;
 
-    ServiceConfig cfg = GetConfigSnapshot();
     uint64_t now = GetTickCount64();
-    int smoothed = rssi;
+    bool inColdBootWindow = (g_serviceStartTickMs > 0) && ((now - g_serviceStartTickMs) <= 45000ULL);
+    bool isOnDemand = (bleFlags & kWatchKeyBleFlagOnDemand) != 0;
+    bool isCharging = (bleFlags & kWatchKeyBleFlagCharging) != 0;
+
+    std::shared_ptr<DeviceRuntime> target;
     bool shouldPreconnect = false;
     bool shouldUnwrap = false;
     bool shouldLock = false;
-    bool inColdBootWindow = (g_serviceStartTickMs > 0) && ((now - g_serviceStartTickMs) <= 45000ULL);
+    int smoothed = rssi;
 
     {
-        std::lock_guard<std::mutex> lock(g_bleMutex);
-        g_hasEverSeenWatch = true;
-        g_lastSeenTickMs = now;
-        g_lastRawRssi = rssi;
-        g_rssiWindow.push_back(rssi);
-        if (g_rssiWindow.size() > 5) g_rssiWindow.pop_front();
-
-        std::vector<int> sorted(g_rssiWindow.begin(), g_rssiWindow.end());
-        std::sort(sorted.begin(), sorted.end());
-        smoothed = sorted[sorted.size() / 2];
-        g_lastSmoothedRssi = smoothed;
-
-        bool locked = g_sessionLocked.load() || g_dryRunUnwrap;
-        if (locked) {
-            g_farCount = 0;
-            g_farPendingSinceTickMs = 0;
-
-            if (!HasActiveValidGrant() && !g_unwrapInFlight.load()) {
-                bool cooldownPassed = (now - g_lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(cfg.retryCooldownSec) * 1000ULL;
-                uint64_t postLockMs = static_cast<uint64_t>(cfg.postLockCooldownSec) * 1000ULL;
-                uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
-                bool postLockPassed = g_dryRunUnwrap || inColdBootWindow || (lockedAgeMs >= postLockMs);
-                bool preconnectWindow = g_dryRunUnwrap || inColdBootWindow || (lockedAgeMs + 2000ULL >= postLockMs);
-                int requiredNearSamples = inColdBootWindow ? 1 : cfg.nearSamples;
-
-                if (smoothed >= cfg.preconnectRssi && cooldownPassed && preconnectWindow && (now - g_lastPreconnectTickMs) >= 4000) {
-                    g_lastPreconnectTickMs = now;
-                    shouldPreconnect = true;
-                }
-                if (smoothed >= cfg.nearRssi) {
-                    if (postLockPassed) {
-                        ++g_nearCount;
-                        if (g_nearCount >= requiredNearSamples && cooldownPassed) {
-                            g_nearCount = 0;
-                            g_lastUnwrapAttemptTickMs = now;
-                            shouldUnwrap = true;
-                        }
-                    }
-                } else {
-                    g_nearCount = 0;
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (!advertisedDeviceId.empty()) {
+            for (const auto& d : g_devices) {
+                if (d->cfg.enabled && d->cfg.deviceId == advertisedDeviceId) {
+                    target = d;
+                    break;
                 }
             }
         } else {
-            g_nearCount = 0;
-            if (cfg.autoLock) {
-                if (smoothed <= cfg.farRssi) {
-                    ++g_farCount;
-                    if (g_farCount >= cfg.farSamples) {
-                        if (g_farPendingSinceTickMs == 0) g_farPendingSinceTickMs = now;
-                        if (now - g_farPendingSinceTickMs >= static_cast<uint64_t>(cfg.lockGraceSec) * 1000ULL) {
-                            shouldLock = true;
-                            g_farCount = 0;
-                            g_farPendingSinceTickMs = 0;
+            // Backward compatibility: legacy watch firmware without 0x7D2A ManufacturerData -> primary watch
+            for (const auto& d : g_devices) {
+                if (d->cfg.enabled && d->cfg.deviceType == "watch") {
+                    target = d;
+                    break;
+                }
+            }
+            if (!target && !g_devices.empty() && g_devices[0]->cfg.enabled) {
+                target = g_devices[0];
+            }
+        }
+
+        if (!target) return;
+
+        target->hasEverSeen = true;
+        target->lastSeenTickMs = now;
+        target->lastRawRssi = rssi;
+        target->isCharging = isCharging;
+        target->rssiWindow.push_back(rssi);
+        if (target->rssiWindow.size() > 5) target->rssiWindow.pop_front();
+
+        std::vector<int> sorted(target->rssiWindow.begin(), target->rssiWindow.end());
+        std::sort(sorted.begin(), sorted.end());
+        smoothed = sorted[sorted.size() / 2];
+        target->lastSmoothedRssi = smoothed;
+
+        bool locked = g_sessionLocked.load() || g_dryRunUnwrap;
+        if (locked) {
+            target->farCount = 0;
+            target->farPendingSinceTickMs = 0;
+
+            if (!HasActiveValidGrant() && !g_unwrapInFlight.load() && !isCharging) {
+                // Respect device priority: if a higher-priority device was seen near within 3s and isn't cooling down, defer.
+                bool higherPriorityReady = false;
+                if (!isOnDemand) {
+                    for (const auto& other : g_devices) {
+                        if (other == target || !other->cfg.enabled || other->cfg.priority >= target->cfg.priority) continue;
+                        bool otherRecent = other->hasEverSeen && (now >= other->lastSeenTickMs) && ((now - other->lastSeenTickMs) <= 3000ULL);
+                        bool otherReady = otherRecent && !other->isCharging && other->lastSmoothedRssi >= other->cfg.nearRssi;
+                        bool otherCooldownPassed = (now - other->lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(g_global.retryCooldownSec) * 1000ULL;
+                        if (otherReady && otherCooldownPassed) {
+                            higherPriorityReady = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!higherPriorityReady) {
+                    bool cooldownPassed = (now - target->lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(g_global.retryCooldownSec) * 1000ULL;
+                    uint64_t postLockMs = static_cast<uint64_t>(g_global.postLockCooldownSec) * 1000ULL;
+                    uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
+                    bool postLockPassed = g_dryRunUnwrap || inColdBootWindow || isOnDemand || (lockedAgeMs >= postLockMs);
+                    bool preconnectWindow = g_dryRunUnwrap || inColdBootWindow || isOnDemand || (lockedAgeMs + 2000ULL >= postLockMs);
+                    int requiredNearSamples = (inColdBootWindow || isOnDemand) ? 1 : target->cfg.nearSamples;
+
+                    if (smoothed >= target->cfg.PreconnectRssi() && cooldownPassed && preconnectWindow &&
+                        (now - target->lastPreconnectTickMs) >= 4000ULL) {
+                        target->lastPreconnectTickMs = now;
+                        shouldPreconnect = true;
+                    }
+                    if (smoothed >= target->cfg.nearRssi) {
+                        if (postLockPassed) {
+                            ++target->nearCount;
+                            if (target->nearCount >= requiredNearSamples && cooldownPassed) {
+                                target->nearCount = 0;
+                                target->lastUnwrapAttemptTickMs = now;
+                                shouldUnwrap = true;
+                            }
+                        }
+                    } else {
+                        target->nearCount = 0;
+                    }
+                }
+            }
+        } else {
+            target->nearCount = 0;
+            if (g_global.autoLock && target->cfg.participatesAutoLock && !isCharging) {
+                if (smoothed <= target->cfg.farRssi) {
+                    ++target->farCount;
+                    if (target->farCount >= target->cfg.farSamples) {
+                        if (target->farPendingSinceTickMs == 0) target->farPendingSinceTickMs = now;
+                        if (now - target->farPendingSinceTickMs >= static_cast<uint64_t>(target->cfg.lockGraceSec) * 1000ULL) {
+                            // Only auto-lock if no other auto-lock-participating device is still nearby
+                            bool anyOtherNear = false;
+                            for (const auto& other : g_devices) {
+                                if (other == target || !other->cfg.enabled || !other->cfg.participatesAutoLock) continue;
+                                bool otherRecent = other->hasEverSeen && (now >= other->lastSeenTickMs) &&
+                                    ((now - other->lastSeenTickMs) < static_cast<uint64_t>(other->cfg.farTimeoutSec) * 1000ULL);
+                                if (otherRecent && other->lastSmoothedRssi > other->cfg.farRssi) {
+                                    anyOtherNear = true;
+                                    break;
+                                }
+                            }
+                            if (!anyOtherNear) {
+                                shouldLock = true;
+                                target->farCount = 0;
+                                target->farPendingSinceTickMs = 0;
+                            }
                         }
                     }
                 } else {
-                    g_farCount = 0;
-                    g_farPendingSinceTickMs = 0;
+                    target->farCount = 0;
+                    target->farPendingSinceTickMs = 0;
                 }
             }
         }
     }
 
     if (shouldUnwrap) {
-        TriggerUnwrapAsync(smoothed);
+        TriggerUnwrapAsync(target, smoothed);
     } else if (shouldPreconnect) {
-        TriggerPreconnectAsync();
+        TriggerPreconnectAsync(target);
     } else if (shouldLock) {
         TriggerActiveSessionLock();
     }
@@ -1059,40 +1147,14 @@ void HandleBleRssiSample(int rssi) {
 void RunServiceCore() {
     g_stopping.store(false);
     g_serviceStartTickMs = GetTickCount64();
-    LoadConfig(g_configPath, false);
-    ServiceConfig initCfg = GetConfigSnapshot();
-
-    try {
-        auto idPub = watchkey::crypto::ReadFileBytes(initCfg.idPubPath);
-        std::string fp = watchkey::crypto::CalculateFingerprint(idPub);
-        std::wstring wfp(fp.begin(), fp.end());
-        {
-            std::lock_guard<std::mutex> clk(g_cryptoMutex);
-            g_identityPubDer = std::move(idPub);
-        }
-        LogMsg(L"Loaded identity pubkey (fp=%ls)", wfp.c_str());
-    } catch (std::exception const& ex) {
-        std::string m = ex.what();
-        std::wstring wm(m.begin(), m.end());
-        LogMsg(L"FATAL: cannot load identity pubkey %ls: %ls", initCfg.idPubPath.c_str(), wm.c_str());
-        return;
-    }
-
-    if (initCfg.watchBtAddr != 0) {
-        std::lock_guard<std::mutex> clk(g_cryptoMutex);
-        g_rfcommClient = std::make_shared<watchkey::rfcomm::RfcommClient>(initCfg.watchBtAddr);
-    } else {
-        LogMsg(L"WARNING: watch_bt_addr not configured in config.ini; waiting for pairing/config reload");
-    }
+    LoadOrReloadRegistry(false);
 
     uint32_t initSid = 0xFFFFFFFF;
     bool initLocked = false;
     QueryConsoleSessionLockState(initSid, initLocked);
     g_activeSessionId.store(initSid);
     g_sessionLocked.store(initLocked);
-    LogMsg(L"Initial console session=%lu locked=%d autoLock=%d idleSec=%d nearRssi=%d preRssi=%d farRssi=%d",
-           initSid, initLocked ? 1 : 0, initCfg.autoLock ? 1 : 0, initCfg.autoLockIdleSec,
-           initCfg.nearRssi, initCfg.preconnectRssi, initCfg.farRssi);
+    LogMsg(L"Initial console session=%lu locked=%d", initSid, initLocked ? 1 : 0);
 
     HANDLE pipeThread = nullptr;
     if (!g_consoleMode) {
@@ -1104,7 +1166,7 @@ void RunServiceCore() {
         }
         pipeThread = CreateThread(nullptr, 0, CpPipeThread, nullptr, 0, nullptr);
     } else {
-        LogMsg(L"Console mode: SYSTEM-only CP pipe disabled; BLE + RFCOMM state machine active");
+        LogMsg(L"Console mode: SYSTEM-only CP pipe disabled; multi-device BLE + Transport active");
     }
 
     init_apartment(apartment_type::multi_threaded);
@@ -1112,18 +1174,39 @@ void RunServiceCore() {
     watcher.ScanningMode(BluetoothLEScanningMode::Active);
 
     auto recvRevoker = watcher.Received(auto_revoke, [](auto const&, BluetoothLEAdvertisementReceivedEventArgs const& args) {
-        auto uuids = args.Advertisement().ServiceUuids();
-        for (auto const& u : uuids) {
+        auto adv = args.Advertisement();
+        bool hasWatchKeyUuid = false;
+        for (auto const& u : adv.ServiceUuids()) {
             if (u == kBleServiceWinrtUuid) {
-                HandleBleRssiSample(args.RawSignalStrengthInDBm());
+                hasWatchKeyUuid = true;
                 break;
             }
         }
+        if (!hasWatchKeyUuid) return;
+
+        std::string devId;
+        uint8_t flags = 0;
+        for (auto const& mfg : adv.ManufacturerData()) {
+            if (mfg.CompanyId() == kWatchKeyBleCompanyId) {
+                auto buf = mfg.Data();
+                if (buf && buf.Length() >= 8) {
+                    auto reader = DataReader::FromBuffer(buf);
+                    std::vector<uint8_t> bytes(buf.Length());
+                    reader.ReadBytes(bytes);
+                    if (bytes[0] == kWatchKeyBleMfgVersion) {
+                        flags = bytes[1];
+                        devId = watchkey::crypto::BytesToHexLower(bytes.data() + 2, 6);
+                    }
+                }
+                break;
+            }
+        }
+        HandleBleAdvertisement(args.RawSignalStrengthInDBm(), devId, flags);
     });
 
     auto stopRevoker = watcher.Stopped(auto_revoke, [](auto const&, BluetoothLEAdvertisementWatcherStoppedEventArgs const& args) {
         {
-            std::lock_guard<std::mutex> lk(g_bleMutex);
+            std::lock_guard<std::mutex> lk(g_stateMutex);
             g_bleWatcherStatus = static_cast<int>(BluetoothLEAdvertisementWatcherStatus::Stopped);
         }
         LogMsg(L"BLE watcher stopped (error=%d); will auto-restart", static_cast<int>(args.Error()));
@@ -1134,14 +1217,14 @@ void RunServiceCore() {
         try {
             auto st = watcher.Status();
             if (st == BluetoothLEAdvertisementWatcherStatus::Started) {
-                std::lock_guard<std::mutex> lk(g_bleMutex);
+                std::lock_guard<std::mutex> lk(g_stateMutex);
                 g_bleWatcherStatus = static_cast<int>(st);
                 return true;
             }
             watcher.Start();
             auto newSt = watcher.Status();
             {
-                std::lock_guard<std::mutex> lk(g_bleMutex);
+                std::lock_guard<std::mutex> lk(g_stateMutex);
                 g_bleWatcherStatus = static_cast<int>(newSt);
             }
             LogMsg(L"BLE watcher started (%ls, status=%d)", reason, static_cast<int>(newSt));
@@ -1149,7 +1232,7 @@ void RunServiceCore() {
             return newSt == BluetoothLEAdvertisementWatcherStatus::Started;
         } catch (hresult_error const& ex) {
             {
-                std::lock_guard<std::mutex> lk(g_bleMutex);
+                std::lock_guard<std::mutex> lk(g_stateMutex);
                 g_bleWatcherStatus = static_cast<int>(watcher.Status());
             }
             LogMsg(L"BLE watcher Start() failed (%ls) hr=0x%08X", reason, static_cast<uint32_t>(ex.code()));
@@ -1160,8 +1243,15 @@ void RunServiceCore() {
     };
 
     tryStartWatcher(L"startup");
-    if (initLocked && initCfg.watchBtAddr != 0) {
-        TriggerPreconnectAsync();
+    if (initLocked) {
+        std::shared_ptr<DeviceRuntime> primary;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMutex);
+            for (const auto& d : g_devices) {
+                if (d->cfg.enabled && d->transport) { primary = d; break; }
+            }
+        }
+        if (primary) TriggerPreconnectAsync(primary);
     }
 
     uint64_t nextBleRetryTickMs = 0;
@@ -1170,26 +1260,24 @@ void RunServiceCore() {
     while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
         uint64_t now = GetTickCount64();
 
-        // Hot-reload config.ini when modified or signaled via SERVICE_CONTROL_PARAMCHANGE
         bool reloadNow = g_configReloadRequested.exchange(false);
         if (!reloadNow) {
-            FILETIME ft{};
-            if (GetFileLastWriteTime(g_configPath, ft)) {
-                if (!g_hasConfigWriteTime ||
-                    ft.dwLowDateTime != g_lastConfigWriteTime.dwLowDateTime ||
-                    ft.dwHighDateTime != g_lastConfigWriteTime.dwHighDateTime) {
+            FILETIME ftReg{};
+            if (GetFileLastWriteTime(g_registryPath, ftReg)) {
+                if (!g_hasRegistryWriteTime ||
+                    ftReg.dwLowDateTime != g_lastRegistryWriteTime.dwLowDateTime ||
+                    ftReg.dwHighDateTime != g_lastRegistryWriteTime.dwHighDateTime) {
                     reloadNow = true;
                 }
             }
         }
         if (reloadNow) {
-            LoadConfig(g_configPath, true);
+            LoadOrReloadRegistry(true);
         }
 
-        // BLE watcher self-healing (cold-boot bluetooth readiness, sleep/resume, radio toggle)
         auto watcherStatus = watcher.Status();
         {
-            std::lock_guard<std::mutex> lk(g_bleMutex);
+            std::lock_guard<std::mutex> lk(g_stateMutex);
             g_bleWatcherStatus = static_cast<int>(watcherStatus);
         }
         bool needBleRestart = g_bleRestartRequested.exchange(false) ||
@@ -1205,20 +1293,16 @@ void RunServiceCore() {
                 } else {
                     bool inFastWindow = (now - g_serviceStartTickMs) <= 30000ULL;
                     nextBleRetryTickMs = now + (inFastWindow ? 1000ULL : bleBackoffMs);
-                    if (!inFastWindow) {
-                        bleBackoffMs = std::min<uint64_t>(bleBackoffMs * 2ULL, 16000ULL);
-                    }
+                    if (!inFastWindow) bleBackoffMs = std::min<uint64_t>(bleBackoffMs * 2ULL, 16000ULL);
                 }
             }
         } else {
             bleBackoffMs = 1000;
         }
 
-        // Expire stale grant & update status.json
         HasActiveValidGrant();
         WriteStatusJson(false);
 
-        // Session lock state sync (always poll in console mode; in service mode also sync while locked/cold-boot)
         if (g_consoleMode || (now - g_serviceStartTickMs) <= 60000ULL) {
             uint32_t sid = 0xFFFFFFFF;
             bool locked = false;
@@ -1227,9 +1311,9 @@ void RunServiceCore() {
                 bool prev = g_sessionLocked.exchange(locked);
                 if (prev != locked) {
                     if (locked) {
-                        std::lock_guard<std::mutex> lk(g_bleMutex);
+                        std::lock_guard<std::mutex> lk(g_stateMutex);
                         g_lockedSinceTickMs = GetTickCount64();
-                        g_nearCount = 0;
+                        for (auto& d : g_devices) d->nearCount = 0;
                     }
                     LogMsg(L"Session state changed (polled): locked=%d session=%lu", locked ? 1 : 0, sid);
                     ClearActiveGrant(L"session state changed");
@@ -1237,15 +1321,28 @@ void RunServiceCore() {
             }
         }
 
-        // Far-timeout auto-lock check (when unlocked and watch advertisement disappeared)
-        ServiceConfig cfg = GetConfigSnapshot();
-        if (!g_sessionLocked.load() && cfg.autoLock) {
+        // Multi-device far-timeout auto-lock check
+        if (!g_sessionLocked.load()) {
             bool timeoutLock = false;
+            int idleSec = 15;
             {
-                std::lock_guard<std::mutex> lock(g_bleMutex);
-                if (g_hasEverSeenWatch && g_lastSeenTickMs > 0) {
-                    uint64_t age = GetTickCount64() - g_lastSeenTickMs;
-                    if (age >= static_cast<uint64_t>(cfg.farTimeoutSec) * 1000ULL) {
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                idleSec = g_global.autoLockIdleSec;
+                if (g_global.autoLock) {
+                    bool anyAutoLockSeen = false;
+                    bool allTimedOut = true;
+                    for (const auto& d : g_devices) {
+                        if (!d->cfg.enabled || !d->cfg.participatesAutoLock) continue;
+                        if (d->hasEverSeen && d->lastSeenTickMs > 0) {
+                            anyAutoLockSeen = true;
+                            uint64_t age = now - d->lastSeenTickMs;
+                            if (age < static_cast<uint64_t>(d->cfg.farTimeoutSec) * 1000ULL || d->isCharging) {
+                                allTimedOut = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (anyAutoLockSeen && allTimedOut) {
                         timeoutLock = true;
                     }
                 }
@@ -1253,16 +1350,18 @@ void RunServiceCore() {
             if (timeoutLock) {
                 uint32_t sid = WTSGetActiveConsoleSessionId();
                 uint64_t idleMs = 0;
-                bool userActive = (cfg.autoLockIdleSec > 0) &&
+                bool userActive = (idleSec > 0) &&
                     QueryConsoleSessionIdleMs(sid, idleMs) &&
-                    idleMs < static_cast<uint64_t>(cfg.autoLockIdleSec) * 1000ULL;
+                    idleMs < static_cast<uint64_t>(idleSec) * 1000ULL;
                 if (!userActive) {
                     {
-                        std::lock_guard<std::mutex> lock(g_bleMutex);
-                        g_hasEverSeenWatch = false;
+                        std::lock_guard<std::mutex> lk(g_stateMutex);
+                        for (auto& d : g_devices) {
+                            if (d->cfg.participatesAutoLock) d->hasEverSeen = false;
+                        }
                     }
-                    LogMsg(L"Watch BLE advertisement timed out (>=%ds, idle>=%ds)",
-                           cfg.farTimeoutSec, cfg.autoLockIdleSec);
+                    LogMsg(L"All auto-lock devices BLE timed out (measuredIdle=%llums, threshold=%ds)",
+                           static_cast<unsigned long long>(idleMs), idleSec);
                     TriggerActiveSessionLock();
                 }
             }
@@ -1272,23 +1371,22 @@ void RunServiceCore() {
     g_stopping.store(true);
     try { watcher.Stop(); } catch (...) {}
 
-    std::shared_ptr<watchkey::rfcomm::RfcommClient> clientToClose;
+    std::vector<std::shared_ptr<watchkey::transport::ITransport>> toClose;
     {
-        std::lock_guard<std::mutex> clk(g_cryptoMutex);
-        clientToClose = g_rfcommClient;
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        for (auto& d : g_devices) {
+            if (d->transport) toClose.push_back(d->transport);
+        }
     }
-    if (clientToClose) {
-        clientToClose->CloseAll();
-    }
+    for (auto& t : toClose) t->CloseAll();
 
-    // Wait for any in-flight background RFCOMM tasks before tearing down shared state
     for (int i = 0; i < 100 && g_bgTaskCount.load() > 0; ++i) {
         Sleep(50);
     }
 
     {
-        std::lock_guard<std::mutex> clk(g_cryptoMutex);
-        g_rfcommClient.reset();
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_devices.clear();
     }
     ClearActiveGrant(L"service stopping");
 
@@ -1339,27 +1437,30 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData
     if (control == SERVICE_CONTROL_SESSIONCHANGE) {
         auto* notif = reinterpret_cast<WTSSESSION_NOTIFICATION*>(eventData);
         DWORD sid = notif ? notif->dwSessionId : WTSGetActiveConsoleSessionId();
-        ServiceConfig cfg = GetConfigSnapshot();
         if (eventType == WTS_SESSION_LOCK) {
             g_activeSessionId.store(sid);
             g_sessionLocked.store(true);
+            int postLock = 5;
             {
-                std::lock_guard<std::mutex> lk(g_bleMutex);
+                std::lock_guard<std::mutex> lk(g_stateMutex);
                 g_lockedSinceTickMs = GetTickCount64();
-                g_nearCount = 0;
+                postLock = g_global.postLockCooldownSec;
+                for (auto& d : g_devices) d->nearCount = 0;
             }
             ClearActiveGrant(L"WTS_SESSION_LOCK");
-            LogMsg(L"Event: WTS_SESSION_LOCK (session=%lu, postLockCooldown=%ds)", sid, cfg.postLockCooldownSec);
+            LogMsg(L"Event: WTS_SESSION_LOCK (session=%lu, postLockCooldown=%ds)", sid, postLock);
         } else if (eventType == WTS_SESSION_UNLOCK) {
             g_activeSessionId.store(sid);
             g_sessionLocked.store(false);
             ClearActiveGrant(L"WTS_SESSION_UNLOCK");
-            std::shared_ptr<watchkey::rfcomm::RfcommClient> client;
+            std::vector<std::shared_ptr<watchkey::transport::ITransport>> ts;
             {
-                std::lock_guard<std::mutex> clk(g_cryptoMutex);
-                client = g_rfcommClient;
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                for (auto& d : g_devices) {
+                    if (d->transport) ts.push_back(d->transport);
+                }
             }
-            if (client) client->ClosePreconnected();
+            for (auto& t : ts) t->ClosePreconnected();
             LogMsg(L"Event: WTS_SESSION_UNLOCK (session=%lu)", sid);
         } else if (eventType == WTS_CONSOLE_CONNECT) {
             uint32_t curSid = sid;
@@ -1392,7 +1493,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetSvcStatus(SERVICE_RUNNING);
 
-    LogMsg(L"WatchKeyService started (Session 0 LocalSystem, grantPageLocked=%d)", g_grantPageLocked ? 1 : 0);
+    LogMsg(L"WatchKeyService started (Session 0 LocalSystem, multi-device, grantPageLocked=%d)", g_grantPageLocked ? 1 : 0);
     RunServiceCore();
 
     CloseHandle(g_stopEvent);
@@ -1413,6 +1514,7 @@ int wmain(int argc, wchar_t* argv[]) {
         std::wstring a = argv[i];
         if (a == L"--console") g_consoleMode = true;
         else if (a == L"--dry-run-unwrap") g_dryRunUnwrap = true;
+        else if (a == L"--registry" && i + 1 < argc) g_registryPath = argv[++i];
         else if (a == L"--config" && i + 1 < argc) g_configPath = argv[++i];
         else if (a == L"--duration" && i + 1 < argc) consoleDurationSec = std::stoi(argv[++i]);
     }

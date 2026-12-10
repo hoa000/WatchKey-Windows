@@ -859,4 +859,187 @@ struct VaultEnvelope {
     }
 };
 
+inline std::string DeviceIdFromFingerprint(const std::string& fp) {
+    std::string hex;
+    hex.reserve(12);
+    for (char c : fp) {
+        if (c == '-' || c == ':' || c == ' ') continue;
+        if (c >= 'A' && c <= 'F') hex.push_back(static_cast<char>(c - 'A' + 'a'));
+        else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) hex.push_back(c);
+        if (hex.size() == 12) break;
+    }
+    return hex;
+}
+
+inline std::string BytesToHexLower(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+        out.push_back(kHex[data[i] & 0x0F]);
+    }
+    return out;
+}
+
+inline std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+struct VaultDeviceSlot {
+    std::string deviceId;
+    std::string identityFingerprint;
+    std::array<uint8_t, 256> wrappedDek{};
+};
+
+// Multi-device vault envelope (WKV4): single AES-256-GCM credential ciphertext + N per-device wrapped DEK slots.
+// Also seamlessly reads legacy single-device WKV3 envelopes for zero-disruption upgrades.
+struct MultiVaultEnvelope {
+    bool isLegacyV3 = false;
+    std::string userSid;
+    std::array<uint8_t, 12> iv{};
+    std::vector<uint8_t> ciphertext;
+    std::vector<VaultDeviceSlot> slots;
+
+    const VaultDeviceSlot* FindSlot(const std::string& deviceId, const std::string& fp) const {
+        for (const auto& s : slots) {
+            if (!deviceId.empty() && s.deviceId == deviceId) return &s;
+            if (!fp.empty() && s.identityFingerprint == fp) return &s;
+        }
+        return nullptr;
+    }
+
+    bool RemoveSlot(const std::string& deviceId) {
+        auto it = std::remove_if(slots.begin(), slots.end(), [&](const VaultDeviceSlot& s) {
+            return s.deviceId == deviceId;
+        });
+        if (it == slots.end()) return false;
+        slots.erase(it, slots.end());
+        return true;
+    }
+
+    void UpsertSlot(const VaultDeviceSlot& slot) {
+        for (auto& s : slots) {
+            if (s.deviceId == slot.deviceId) {
+                s = slot;
+                return;
+            }
+        }
+        slots.push_back(slot);
+    }
+
+    std::vector<uint8_t> Serialize() const {
+        auto pushU16 = [](std::vector<uint8_t>& out, uint16_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            out.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        auto pushU32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            out.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+
+        std::vector<uint8_t> out;
+        out.insert(out.end(), {'W', 'K', 'V', '4'});
+        pushU16(out, static_cast<uint16_t>(userSid.size()));
+        out.insert(out.end(), userSid.begin(), userSid.end());
+        out.insert(out.end(), iv.begin(), iv.end());
+        pushU32(out, static_cast<uint32_t>(ciphertext.size()));
+        out.insert(out.end(), ciphertext.begin(), ciphertext.end());
+        pushU16(out, static_cast<uint16_t>(slots.size()));
+        for (const auto& s : slots) {
+            pushU16(out, static_cast<uint16_t>(s.deviceId.size()));
+            out.insert(out.end(), s.deviceId.begin(), s.deviceId.end());
+            pushU16(out, static_cast<uint16_t>(s.identityFingerprint.size()));
+            out.insert(out.end(), s.identityFingerprint.begin(), s.identityFingerprint.end());
+            pushU16(out, static_cast<uint16_t>(s.wrappedDek.size()));
+            out.insert(out.end(), s.wrappedDek.begin(), s.wrappedDek.end());
+        }
+        return out;
+    }
+
+    static MultiVaultEnvelope DeserializeAny(const uint8_t* buf, size_t len) {
+        if (len >= 4 && std::memcmp(buf, "WKV3", 4) == 0) {
+            auto v3 = VaultEnvelope::Deserialize(buf, len);
+            MultiVaultEnvelope m;
+            m.isLegacyV3 = true;
+            m.userSid = std::move(v3.userSid);
+            m.iv = v3.iv;
+            m.ciphertext = std::move(v3.ciphertext);
+            VaultDeviceSlot slot;
+            slot.deviceId = DeviceIdFromFingerprint(v3.identityFingerprint);
+            slot.identityFingerprint = std::move(v3.identityFingerprint);
+            slot.wrappedDek = v3.wrappedDek;
+            m.slots.push_back(std::move(slot));
+            return m;
+        }
+        if (len < 10 || std::memcmp(buf, "WKV4", 4) != 0) {
+            throw std::runtime_error("Unsupported or legacy vault format (please re-seal password)");
+        }
+        size_t pos = 4;
+        auto readU16 = [&](uint16_t& v) -> bool {
+            if (pos + 2 > len) return false;
+            v = static_cast<uint16_t>((buf[pos] << 8) | buf[pos + 1]);
+            pos += 2;
+            return true;
+        };
+        auto readU32 = [&](uint32_t& v) -> bool {
+            if (pos + 4 > len) return false;
+            v = (static_cast<uint32_t>(buf[pos]) << 24) |
+                (static_cast<uint32_t>(buf[pos + 1]) << 16) |
+                (static_cast<uint32_t>(buf[pos + 2]) << 8) |
+                static_cast<uint32_t>(buf[pos + 3]);
+            pos += 4;
+            return true;
+        };
+
+        MultiVaultEnvelope m;
+        uint16_t sidLen = 0;
+        if (!readU16(sidLen) || pos + sidLen + 12 + 4 > len) {
+            throw std::runtime_error("Truncated WKV4 header");
+        }
+        m.userSid.assign(reinterpret_cast<const char*>(buf + pos), sidLen);
+        pos += sidLen;
+        std::memcpy(m.iv.data(), buf + pos, 12);
+        pos += 12;
+
+        uint32_t ctLen = 0;
+        if (!readU32(ctLen) || pos + ctLen + 2 > len) {
+            throw std::runtime_error("Truncated WKV4 ciphertext");
+        }
+        m.ciphertext.assign(buf + pos, buf + pos + ctLen);
+        pos += ctLen;
+
+        uint16_t slotCount = 0;
+        if (!readU16(slotCount) || slotCount > 64) {
+            throw std::runtime_error("Invalid WKV4 slot count");
+        }
+        m.slots.reserve(slotCount);
+        for (uint16_t i = 0; i < slotCount; ++i) {
+            VaultDeviceSlot s;
+            uint16_t idLen = 0, fpLen = 0, dekLen = 0;
+            if (!readU16(idLen) || pos + idLen > len) throw std::runtime_error("Truncated WKV4 slot id");
+            s.deviceId.assign(reinterpret_cast<const char*>(buf + pos), idLen);
+            pos += idLen;
+            if (!readU16(fpLen) || pos + fpLen > len) throw std::runtime_error("Truncated WKV4 slot fp");
+            s.identityFingerprint.assign(reinterpret_cast<const char*>(buf + pos), fpLen);
+            pos += fpLen;
+            if (!readU16(dekLen) || dekLen != 256 || pos + dekLen > len) throw std::runtime_error("Invalid WKV4 wrappedDek");
+            std::memcpy(s.wrappedDek.data(), buf + pos, 256);
+            pos += 256;
+            m.slots.push_back(std::move(s));
+        }
+        if (pos != len) {
+            throw std::runtime_error("Trailing bytes in WKV4 envelope");
+        }
+        return m;
+    }
+};
+
 } // namespace watchkey::crypto

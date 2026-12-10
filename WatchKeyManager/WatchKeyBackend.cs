@@ -32,6 +32,21 @@ public sealed class WatchKeyConfig
     public string VaultPath { get; set; } = @"C:\ProgramData\WatchKey\vault.bin";
 }
 
+public sealed class WatchKeyDeviceLiveStatus
+{
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("device_type")] public string DeviceType { get; set; } = "watch";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
+    [JsonPropertyName("priority")] public int Priority { get; set; } = 10;
+    [JsonPropertyName("raw_rssi")] public int RawRssi { get; set; } = -127;
+    [JsonPropertyName("smoothed_rssi")] public int SmoothedRssi { get; set; } = -127;
+    [JsonPropertyName("last_seen_age_ms")] public long LastSeenAgeMs { get; set; } = -1;
+    [JsonPropertyName("charging")] public bool Charging { get; set; }
+    [JsonPropertyName("last_unwrap_rtt_ms")] public long LastUnwrapRttMs { get; set; } = -1;
+    [JsonPropertyName("last_event")] public string LastEvent { get; set; } = "";
+}
+
 public sealed class WatchKeyLiveStatus
 {
     [JsonPropertyName("updated_at")] public string UpdatedAt { get; set; } = "";
@@ -45,6 +60,49 @@ public sealed class WatchKeyLiveStatus
     [JsonPropertyName("has_active_grant")] public bool HasActiveGrant { get; set; }
     [JsonPropertyName("last_unwrap_rtt_ms")] public long LastUnwrapRttMs { get; set; } = -1;
     [JsonPropertyName("last_event")] public string LastEvent { get; set; } = "";
+    [JsonPropertyName("devices")] public List<WatchKeyDeviceLiveStatus> Devices { get; set; } = new();
+}
+
+public sealed class WatchKeyGlobalSettings
+{
+    [JsonPropertyName("auto_lock")] public bool AutoLock { get; set; }
+    [JsonPropertyName("auto_lock_idle_sec")] public int AutoLockIdleSec { get; set; } = 15;
+    [JsonPropertyName("auto_submit")] public bool AutoSubmit { get; set; } = true;
+    [JsonPropertyName("post_lock_cooldown_sec")] public int PostLockCooldownSec { get; set; } = 5;
+    [JsonPropertyName("retry_cooldown_sec")] public int RetryCooldownSec { get; set; } = 3;
+    [JsonPropertyName("grant_ttl_sec")] public int GrantTtlSec { get; set; } = 15;
+    [JsonPropertyName("max_rtt_ms_silent")] public int MaxRttMsSilent { get; set; } = 2000;
+    [JsonPropertyName("max_rtt_ms_confirmed")] public int MaxRttMsConfirmed { get; set; } = 15000;
+    [JsonPropertyName("max_rtt_ms_biometric")] public int MaxRttMsBiometric { get; set; } = 20000;
+}
+
+public sealed class WatchKeyDeviceEntry
+{
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "WatchKey Watch";
+    [JsonPropertyName("device_type")] public string DeviceType { get; set; } = "watch";
+    [JsonPropertyName("transport")] public string Transport { get; set; } = "rfcomm";
+    [JsonPropertyName("address")] public string Address { get; set; } = "";
+    [JsonPropertyName("identity_fingerprint")] public string IdentityFingerprint { get; set; } = "";
+    [JsonPropertyName("id_pub_file")] public string IdPubFile { get; set; } = "";
+    [JsonPropertyName("vault_pub_file")] public string VaultPubFile { get; set; } = "";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
+    [JsonPropertyName("priority")] public int Priority { get; set; } = 10;
+    [JsonPropertyName("unlock_policy")] public string UnlockPolicy { get; set; } = "silent_or_confirm";
+    [JsonPropertyName("near_rssi")] public int NearRssi { get; set; } = -62;
+    [JsonPropertyName("far_rssi")] public int FarRssi { get; set; } = -80;
+    [JsonPropertyName("near_samples")] public int NearSamples { get; set; } = 2;
+    [JsonPropertyName("far_samples")] public int FarSamples { get; set; } = 4;
+    [JsonPropertyName("far_timeout_sec")] public int FarTimeoutSec { get; set; } = 10;
+    [JsonPropertyName("lock_grace_sec")] public int LockGraceSec { get; set; } = 3;
+    [JsonPropertyName("participates_auto_lock")] public bool ParticipatesAutoLock { get; set; } = true;
+}
+
+public sealed class WatchKeyDeviceRegistry
+{
+    [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 1;
+    [JsonPropertyName("global")] public WatchKeyGlobalSettings Global { get; set; } = new();
+    [JsonPropertyName("devices")] public List<WatchKeyDeviceEntry> Devices { get; set; } = new();
 }
 
 public static class WatchKeyBackend
@@ -53,8 +111,10 @@ public static class WatchKeyBackend
     public const string AutoStartTaskName = "WatchKeyManagerTray";
     public const string InstallDir = @"C:\Program Files\WatchKey";
     public const string DataDir = @"C:\ProgramData\WatchKey";
+    public const string DevicesJsonPath = @"C:\ProgramData\WatchKey\devices.json";
     public const string ConfigPath = @"C:\ProgramData\WatchKey\config.ini";
     public const string StatusPath = @"C:\ProgramData\WatchKey\status.json";
+    public const string UserInputPath = @"C:\ProgramData\WatchKey\user-input.json";
     public const string VaultPath = @"C:\ProgramData\WatchKey\vault.bin";
     public const string IdPubPath = @"C:\ProgramData\WatchKey\watchkey_public_key.der";
     public const string VaultPubPath = @"C:\ProgramData\WatchKey\watchkey_vault_pubkey.der";
@@ -118,6 +178,145 @@ public static class WatchKeyBackend
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    public static void WriteUserInputTelemetry()
+    {
+        try
+        {
+            var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+            if (!GetLastInputInfo(ref lii)) return;
+            uint idleMs = unchecked((uint)Environment.TickCount - lii.dwTime);
+            long tickMs = Environment.TickCount64;
+            int sessionId = Process.GetCurrentProcess().SessionId;
+
+            Directory.CreateDirectory(DataDir);
+            string json = $"{{\"session_id\":{sessionId},\"idle_ms\":{idleMs},\"tick_ms\":{tickMs}}}\n";
+            string tmp = UserInputPath + ".tmp";
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            File.Move(tmp, UserInputPath, overwrite: true);
+        }
+        catch { }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BLUETOOTH_DEVICE_SEARCH_PARAMS
+    {
+        public uint dwSize;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnAuthenticated;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnRemembered;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnUnknown;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnConnected;
+        [MarshalAs(UnmanagedType.Bool)] public bool fIssueInquiry;
+        public byte cTimeoutMultiplier;
+        public IntPtr hRadio;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEMTIME
+    {
+        public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct BLUETOOTH_DEVICE_INFO
+    {
+        public uint dwSize;
+        public ulong Address;
+        public uint ulClassofDevice;
+        [MarshalAs(UnmanagedType.Bool)] public bool fConnected;
+        [MarshalAs(UnmanagedType.Bool)] public bool fRemembered;
+        [MarshalAs(UnmanagedType.Bool)] public bool fAuthenticated;
+        public SYSTEMTIME stLastSeen;
+        public SYSTEMTIME stLastUsed;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+        public string szName;
+    }
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    private static extern IntPtr BluetoothFindFirstDevice(
+        ref BLUETOOTH_DEVICE_SEARCH_PARAMS pbtsp,
+        ref BLUETOOTH_DEVICE_INFO pbtdi);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool BluetoothFindNextDevice(
+        IntPtr hFind,
+        ref BLUETOOTH_DEVICE_INFO pbtdi);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool BluetoothFindDeviceClose(IntPtr hFind);
+
+    public static List<(string Name, string Address)> GetPairedBluetoothDevices()
+    {
+        var list = new List<(string Name, string Address)>();
+        try
+        {
+            var search = new BLUETOOTH_DEVICE_SEARCH_PARAMS
+            {
+                dwSize = (uint)Marshal.SizeOf<BLUETOOTH_DEVICE_SEARCH_PARAMS>(),
+                fReturnAuthenticated = true,
+                fReturnRemembered = true,
+                fReturnUnknown = false,
+                fReturnConnected = true,
+                fIssueInquiry = false,
+                cTimeoutMultiplier = 0,
+                hRadio = IntPtr.Zero
+            };
+            var info = new BLUETOOTH_DEVICE_INFO
+            {
+                dwSize = (uint)Marshal.SizeOf<BLUETOOTH_DEVICE_INFO>(),
+                szName = string.Empty
+            };
+
+            IntPtr hFind = BluetoothFindFirstDevice(ref search, ref info);
+            if (hFind == IntPtr.Zero) return list;
+            try
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                do
+                {
+                    if (!info.fAuthenticated) continue;
+                    string mac = FormatBtAddress(info.Address);
+                    if (seen.Add(mac))
+                    {
+                        string name = string.IsNullOrWhiteSpace(info.szName) ? "未知蓝牙设备" : info.szName.Trim();
+                        list.Add((name, mac));
+                    }
+                    info.dwSize = (uint)Marshal.SizeOf<BLUETOOTH_DEVICE_INFO>();
+                } while (BluetoothFindNextDevice(hFind, ref info));
+            }
+            finally
+            {
+                BluetoothFindDeviceClose(hFind);
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    private static string FormatBtAddress(ulong addr)
+    {
+        return string.Format(
+            "{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+            (addr >> 40) & 0xFF,
+            (addr >> 32) & 0xFF,
+            (addr >> 24) & 0xFF,
+            (addr >> 16) & 0xFF,
+            (addr >> 8) & 0xFF,
+            addr & 0xFF);
+    }
 
     #endregion
 
@@ -230,6 +429,75 @@ public static class WatchKeyBackend
         sb.AppendLine($"vault_path={cfg.VaultPath}");
         // Win32 GetPrivateProfileStringW requires UTF-16LE with BOM for non-ASCII path safety.
         File.WriteAllText(ConfigPath, sb.ToString(), Encoding.Unicode);
+    }
+
+    private static readonly JsonSerializerOptions RegistryJsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    public static WatchKeyDeviceRegistry LoadRegistry()
+    {
+        try
+        {
+            if (File.Exists(DevicesJsonPath))
+            {
+                string json = File.ReadAllText(DevicesJsonPath, Encoding.UTF8);
+                var parsed = JsonSerializer.Deserialize<WatchKeyDeviceRegistry>(json);
+                if (parsed != null)
+                {
+                    parsed.Devices.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+                    return parsed;
+                }
+            }
+        }
+        catch { }
+
+        // Fallback from legacy config.ini
+        var cfg = LoadConfig();
+        var reg = new WatchKeyDeviceRegistry
+        {
+            Global = new WatchKeyGlobalSettings
+            {
+                AutoLock = cfg.AutoLock,
+                AutoLockIdleSec = cfg.AutoLockIdleSec,
+                AutoSubmit = cfg.AutoSubmit,
+                PostLockCooldownSec = cfg.PostLockCooldownSec,
+                RetryCooldownSec = cfg.RetryCooldownSec,
+                GrantTtlSec = cfg.GrantTtlSec,
+                MaxRttMsSilent = cfg.MaxRttMs
+            }
+        };
+        if (!string.IsNullOrWhiteSpace(cfg.WatchBtAddr))
+        {
+            reg.Devices.Add(new WatchKeyDeviceEntry
+            {
+                DeviceId = "legacy000001",
+                Name = "OPPO Watch",
+                DeviceType = "watch",
+                Address = cfg.WatchBtAddr,
+                IdPubFile = cfg.IdPubPath,
+                VaultPubFile = VaultPubPath,
+                NearRssi = cfg.NearRssi,
+                FarRssi = cfg.FarRssi,
+                NearSamples = cfg.NearSamples,
+                FarSamples = cfg.FarSamples,
+                FarTimeoutSec = cfg.FarTimeoutSec,
+                LockGraceSec = cfg.LockGraceSec,
+                ParticipatesAutoLock = true
+            });
+        }
+        return reg;
+    }
+
+    public static void SaveRegistry(WatchKeyDeviceRegistry reg)
+    {
+        Directory.CreateDirectory(DataDir);
+        reg.Devices.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+        string json = JsonSerializer.Serialize(reg, RegistryJsonOptions);
+        string tmp = DevicesJsonPath + ".tmp";
+        File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, DevicesJsonPath, overwrite: true);
     }
 
     public static WatchKeyLiveStatus? ReadLiveStatus()
@@ -433,8 +701,8 @@ public static class WatchKeyBackend
             return;
         }
 
-        string exe = Environment.ProcessPath ?? Path.Combine(InstallDir, "WatchKeyManager.exe");
-        string escapedExe = System.Security.SecurityElement.Escape(exe) ?? exe;
+        string trayExe = ResolveToolPath("WatchKeyTray.exe");
+        string escapedExe = System.Security.SecurityElement.Escape(trayExe) ?? trayExe;
         string userId = System.Security.SecurityElement.Escape($@"{Environment.UserDomainName}\{Environment.UserName}") ?? Environment.UserName;
 
         string xml = $"""
@@ -465,7 +733,6 @@ public static class WatchKeyBackend
   <Actions Context="Author">
     <Exec>
       <Command>{escapedExe}</Command>
-      <Arguments>--minimized</Arguments>
     </Exec>
   </Actions>
 </Task>

@@ -43,12 +43,24 @@ if (Test-Path -LiteralPath $svcSrc) {
         Name = "WatchKeyService.exe"
         Src  = $svcSrc
         Libs = @("windowsapp.lib", "bcrypt.lib", "crypt32.lib", "advapi32.lib", "wtsapi32.lib", "user32.lib")
+        ExtraLink = @()
+    }
+}
+
+$traySrc = Join-Path $dir "WatchKeyTray.cpp"
+if (Test-Path -LiteralPath $traySrc) {
+    $targets += @{
+        Name = "WatchKeyTray.exe"
+        Src  = $traySrc
+        Libs = @("user32.lib", "gdi32.lib", "gdiplus.lib", "shell32.lib", "advapi32.lib")
+        ExtraLink = @("/SUBSYSTEM:WINDOWS", "/MANIFEST:EMBED", "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
     }
 }
 
 foreach ($t in $targets) {
     $exe = Join-Path $outDir $t.Name
-    & cl.exe @commonFlags "/Fo$outDir\" "/Fe$exe" $t.Src /link @linkHardening @($t.Libs)
+    $extra = if ($t.ContainsKey("ExtraLink")) { $t.ExtraLink } else { @() }
+    & cl.exe @commonFlags "/Fo$outDir\" "/Fe$exe" $t.Src /link @linkHardening @extra @($t.Libs)
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed for $($t.Name)"
     }

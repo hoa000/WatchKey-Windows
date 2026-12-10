@@ -18,17 +18,20 @@ $installDir = "C:\Program Files\WatchKey"
 $svcSrc = Join-Path $nativeOut "WatchKeyService.exe"
 $cliSrc = Join-Path $nativeOut "WatchKeyVaultCli.exe"
 $cpSrc  = Join-Path $nativeOut "WatchKeyCredentialProvider.dll"
+$traySrc = Join-Path $nativeOut "WatchKeyTray.exe"
 $mgrSrc = Join-Path $mgrOut "WatchKeyManager.exe"
 
-foreach ($p in @($svcSrc, $cliSrc, $cpSrc, $mgrSrc)) {
+foreach ($p in @($svcSrc, $cliSrc, $cpSrc, $traySrc, $mgrSrc)) {
     if (-not (Test-Path -LiteralPath $p)) {
         throw "Build artifact not found: $p"
     }
 }
 
-if (Get-Process -Name WatchKeyManager -ErrorAction SilentlyContinue) {
-    Stop-Process -Name WatchKeyManager -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
+foreach ($procName in @("WatchKeyManager", "WatchKeyTray")) {
+    if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+        Stop-Process -Name $procName -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
+    }
 }
 
 Write-Output "[1/4] Stopping WatchKeyService..."
@@ -44,27 +47,28 @@ if (Get-Process -Name WatchKeyService -ErrorAction SilentlyContinue) {
     Start-Sleep -Milliseconds 800
 }
 
-Write-Output "[2/4] Updating WatchKeyService.exe, WatchKeyVaultCli.exe, WatchKeyCredentialProvider.dll, WatchKeyManager.exe..."
+Write-Output "[2/4] Updating WatchKeyService.exe, WatchKeyVaultCli.exe, WatchKeyCredentialProvider.dll, WatchKeyTray.exe, WatchKeyManager.exe..."
 Copy-Item -LiteralPath $svcSrc -Destination (Join-Path $installDir "WatchKeyService.exe") -Force
 Copy-Item -LiteralPath $cliSrc -Destination (Join-Path $installDir "WatchKeyVaultCli.exe") -Force
 Copy-Item -LiteralPath $cpSrc  -Destination (Join-Path $installDir "WatchKeyCredentialProvider.dll") -Force
+Copy-Item -LiteralPath $traySrc -Destination (Join-Path $installDir "WatchKeyTray.exe") -Force
 Copy-Item -LiteralPath $mgrSrc -Destination (Join-Path $installDir "WatchKeyManager.exe") -Force
 
-Write-Output "[3/4] Configuring bthserv dependency, elevated tray auto-start task, and starting WatchKeyService..."
+Write-Output "[3/4] Configuring bthserv dependency, lightweight C++ tray auto-start task, and starting WatchKeyService..."
 & sc.exe config WatchKeyService depend= bthserv | Out-Host
 & sc.exe start WatchKeyService | Out-Host
 Start-Sleep -Seconds 2
 
-# Migrate tray auto-start from HKCU\Run (blocked by UAC) to elevated ONLOGON scheduled task
+# Register lightweight C++ WatchKeyTray.exe (~1.5 MB RAM) as elevated ONLOGON task
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WatchKeyManager" -ErrorAction SilentlyContinue
-$trayExe = Join-Path $installDir "WatchKeyManager.exe"
-$act = New-ScheduledTaskAction -Execute $trayExe -Argument "--minimized"
+$trayExe = Join-Path $installDir "WatchKeyTray.exe"
+$act = New-ScheduledTaskAction -Execute $trayExe
 $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 Register-ScheduledTask -TaskName "WatchKeyManagerTray" -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
 
-Start-Process -FilePath $trayExe -ArgumentList "--minimized"
+Start-Process -FilePath $trayExe
 
 Write-Output "[4/4] Verification:"
 Get-Service -Name WatchKeyService | Format-Table Name, Status -AutoSize

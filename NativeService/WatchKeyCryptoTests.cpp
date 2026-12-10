@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "WatchKeyCrypto.h"
+#include "WatchKeyDeviceRegistry.h"
 
 #include <array>
 #include <cassert>
@@ -239,6 +240,81 @@ void TestVaultEnvelopeV3AndMachineGuid() {
     Check(legacyRejected, "WKV3 deserializer rejects legacy WKV2 magic");
 }
 
+void TestMultiVaultWkv4AndRegistry() {
+    // 1. WKV4 multi-slot roundtrip & revoke
+    watchkey::crypto::MultiVaultEnvelope mv;
+    mv.userSid = "S-1-5-21-1000-2000-3000-1001";
+    mv.iv.fill(0x55);
+    mv.ciphertext = {10, 20, 30, 40, 50, 60};
+
+    watchkey::crypto::VaultDeviceSlot s1;
+    s1.deviceId = "a4e1f0ad93fe";
+    s1.identityFingerprint = "A4E1-F0AD-93FE-810A-E25F-2D8D-828F-EE45";
+    s1.wrappedDek.fill(0x11);
+
+    watchkey::crypto::VaultDeviceSlot s2;
+    s2.deviceId = "9f3c2188b01e";
+    s2.identityFingerprint = "9F3C-2188-B01E-0001-0002-0003-0004-0005";
+    s2.wrappedDek.fill(0x22);
+
+    mv.UpsertSlot(s1);
+    mv.UpsertSlot(s2);
+
+    auto blob = mv.Serialize();
+    auto parsed = watchkey::crypto::MultiVaultEnvelope::DeserializeAny(blob.data(), blob.size());
+    Check(!parsed.isLegacyV3, "WKV4 parsed as non-legacy");
+    Check(parsed.slots.size() == 2, "WKV4 has 2 device slots");
+    Check(parsed.FindSlot("a4e1f0ad93fe", "") != nullptr, "WKV4 finds slot 1");
+    Check(parsed.FindSlot("9f3c2188b01e", "") != nullptr, "WKV4 finds slot 2");
+    Check(parsed.RemoveSlot("9f3c2188b01e") && parsed.slots.size() == 1, "WKV4 revokes slot 2");
+    Check(parsed.FindSlot("9f3c2188b01e", "") == nullptr, "WKV4 slot 2 no longer present");
+
+    // 2. Legacy WKV3 transparent compatibility via DeserializeAny
+    watchkey::crypto::VaultEnvelope v3;
+    v3.identityFingerprint = s1.identityFingerprint;
+    v3.userSid = mv.userSid;
+    v3.iv.fill(0x77);
+    v3.wrappedDek.fill(0x33);
+    v3.ciphertext = {9, 8, 7, 6};
+    auto v3Blob = v3.Serialize();
+    auto parsedV3 = watchkey::crypto::MultiVaultEnvelope::DeserializeAny(v3Blob.data(), v3Blob.size());
+    Check(parsedV3.isLegacyV3 && parsedV3.slots.size() == 1, "DeserializeAny transparently reads WKV3");
+    Check(parsedV3.slots[0].deviceId == "a4e1f0ad93fe", "WKV3 deviceId derived from fingerprint");
+
+    // 3. DeviceRegistry JSON roundtrip & priority sorting
+    watchkey::registry::DeviceRegistry reg;
+    reg.global.autoLock = true;
+    reg.global.autoLockIdleSec = 20;
+    watchkey::registry::DeviceEntry phone;
+    phone.deviceId = "9f3c2188b01e";
+    phone.name = "OPPO Find X8";
+    phone.deviceType = "phone";
+    phone.address = "AA:BB:CC:DD:EE:FF";
+    phone.priority = 50;
+    phone.unlockPolicy = "require_biometric";
+    phone.participatesAutoLock = false;
+
+    watchkey::registry::DeviceEntry watch;
+    watch.deviceId = "a4e1f0ad93fe";
+    watch.name = "OPPO Watch X3";
+    watch.deviceType = "watch";
+    watch.address = "04:24:05:2A:E6:AC";
+    watch.priority = 10;
+    watch.nearRssi = -58;
+    watch.farRssi = -82;
+
+    reg.UpsertDevice(phone);
+    reg.UpsertDevice(watch);
+    auto json = watchkey::registry::SerializeRegistryJson(reg);
+    auto parsedReg = watchkey::registry::ParseRegistryJson(json);
+    Check(parsedReg.global.autoLock && parsedReg.global.autoLockIdleSec == 20, "Registry global settings roundtrip");
+    Check(parsedReg.devices.size() == 2, "Registry devices count");
+    Check(parsedReg.devices[0].deviceId == "a4e1f0ad93fe" && parsedReg.devices[0].PreconnectRssi() == -68,
+          "Registry sorted by priority and PreconnectRssi == near - 10");
+    Check(parsedReg.devices[1].unlockPolicy == "require_biometric" && !parsedReg.devices[1].participatesAutoLock,
+          "Registry phone policy preserved");
+}
+
 } // namespace
 
 int main() {
@@ -247,6 +323,7 @@ int main() {
     TestEcdhHkdfAesGcm();
     TestStrictRsaSpkiDer();
     TestVaultEnvelopeV3AndMachineGuid();
+    TestMultiVaultWkv4AndRegistry();
     std::cout << "[PASS] WatchKeyCryptoTests: " << g_passed << " assertions passed.\n";
     return 0;
 }

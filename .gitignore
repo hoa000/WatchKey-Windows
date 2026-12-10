@@ -21,6 +21,12 @@ WatchKeyManager/obj/
 WatchKeyManager/publish/
 WatchApp/build/
 WatchApp/app/build/
+WatchApp/app-watch-oppo/build/
+WatchApp/app-watch-wearos-android/build/
+WatchApp/watchkey-core/build/
+WatchApp/keystore/
+*.jks
+*.keystore
 WatchApp/.gradle/
 WatchApp/.idea/
 WatchApp/.kotlin/

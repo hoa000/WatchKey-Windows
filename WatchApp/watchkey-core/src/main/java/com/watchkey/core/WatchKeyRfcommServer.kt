@@ -1,4 +1,4 @@
-package com.watchkey.app
+package com.watchkey.core
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
@@ -15,22 +15,21 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class RfcommPeerEvent {
+    CONNECTED,
+    ENROLLED,
+    UNLOCKED,
+    DISCONNECTED
+}
+
 /**
- * 经典蓝牙 RFCOMM（SPP）按需直连服务端（v2：双向 PC 身份验签 + 独立工作线程与超时保护）。
- *
- * 协议帧格式（大端）：
- * - Request : [len(2B BE)][op(1B)][payload...]
- *     - op=0x00 (AUTH)    : payload = 16B nonce
- *     - op=0x01 (UNWRAP)  : payload = 16B nonce + 65B pcEphPub + 256B wrappedDek + 64B pcSigRaw64
- *     - op=0x02 (VAULTPUB): payload = 16B nonce [+ optional 65B pcIdentityPub to bind]
- * - Response: [len(2B BE)][status(1B)][data...]
- *     - status=0x00: OK
- *     - status=0x01: Gate denied (off-wrist / locked / untrusted PC / user rejected)
- *     - status=0x02: Bad request / error
+ * 经典蓝牙 RFCOMM（SPP）通用服务端（零厂商依赖，通过 [PresenceGate] 解耦门禁与确认弹窗）。
  */
 class WatchKeyRfcommServer(
     private val context: Context,
-    private val canSign: () -> Boolean
+    private val gate: PresenceGate,
+    private val clientTimeoutMs: Long = DEFAULT_CLIENT_TIMEOUT_MS,
+    private val onPeerEvent: ((RfcommPeerEvent) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     @Volatile
@@ -106,12 +105,12 @@ class WatchKeyRfcommServer(
         val watchdog = timeoutScheduler?.schedule({
             try {
                 if (socket.isConnected) {
-                    Log.w(TAG, "RFCOMM 客户端连接超时（${CLIENT_TIMEOUT_MS}ms），强制关闭")
+                    Log.w(TAG, "RFCOMM 客户端连接超时（${clientTimeoutMs}ms），强制关闭")
                     socket.close()
                 }
             } catch (_: Exception) {
             }
-        }, CLIENT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }, clientTimeoutMs, TimeUnit.MILLISECONDS)
 
         try {
             handleClient(socket)
@@ -121,6 +120,7 @@ class WatchKeyRfcommServer(
     }
 
     private fun handleClient(socket: BluetoothSocket) {
+        onPeerEvent?.invoke(RfcommPeerEvent.CONNECTED)
         try {
             socket.use { s ->
                 val input = DataInputStream(s.inputStream)
@@ -139,8 +139,8 @@ class WatchKeyRfcommServer(
                 val payload = body.copyOfRange(1, body.size)
                 Log.i(TAG, "收到 RFCOMM 请求：op=$op, payloadLen=${payload.size}")
 
-                if (!canSign()) {
-                    Log.w(TAG, "在腕/锁屏门禁未通过，拒绝 RFCOMM 请求")
+                if (!gate.canSignBase()) {
+                    Log.w(TAG, "基础门禁未通过，拒绝 RFCOMM 请求")
                     sendResponse(output, 0x01, ByteArray(0))
                     return
                 }
@@ -183,26 +183,33 @@ class WatchKeyRfcommServer(
                             return
                         }
 
-                        val needConfirm = context
-                            .getSharedPreferences(WatchKeyService.PREFS_NAME, Context.MODE_PRIVATE)
-                            .getBoolean(WatchKeyService.KEY_CONFIRM_UNLOCK_POPUP, false)
-                        var userConfirmed = false
-                        if (needConfirm) {
-                            if (!WatchKeyConfirmCoordinator.requestUserConfirmation(context)) {
+                        val decision = gate.evaluateUnwrap()
+                        val responseFlags: Byte = when (decision) {
+                            GateDecision.DENY -> {
                                 sendResponse(output, 0x01, ByteArray(0))
                                 return
                             }
-                            userConfirmed = true
+                            GateDecision.ALLOW_SILENT -> 0x00
+                            GateDecision.REQUIRE_USER_CONFIRM,
+                            GateDecision.REQUIRE_BIOMETRIC -> {
+                                val conf = gate.requestConfirmation(decision)
+                                if (!conf.approved) {
+                                    sendResponse(output, 0x01, ByteArray(0))
+                                    return
+                                }
+                                conf.responseFlags
+                            }
                         }
 
                         val resp = WatchKeyVaultKeyManager.unwrapAndRewrapDek(
                             nonce = nonce,
                             pcEphPubUncompressed = pcEphPub,
                             wrappedDek = wrappedDek,
-                            userConfirmed = userConfirmed
+                            responseFlags = responseFlags
                         )
                         sendResponse(output, 0x00, resp)
-                        Log.i(TAG, "RFCOMM UNWRAP 响应已返回：len=${resp.size}, confirmed=$userConfirmed")
+                        onPeerEvent?.invoke(RfcommPeerEvent.UNLOCKED)
+                        Log.i(TAG, "RFCOMM UNWRAP 响应已返回：len=${resp.size}, flags=$responseFlags")
                     }
 
                     0x02 -> {
@@ -217,16 +224,17 @@ class WatchKeyRfcommServer(
                         }
                         val resp = WatchKeyVaultKeyManager.buildSignedVaultPublicKeyResponse(nonce)
                         sendResponse(output, 0x00, resp)
+                        onPeerEvent?.invoke(RfcommPeerEvent.ENROLLED)
                         Log.i(TAG, "RFCOMM VAULTPUB 响应已返回：len=${resp.size}")
                     }
 
-                    else -> {
-                        sendResponse(output, 0x02, ByteArray(0))
-                    }
+                    else -> sendResponse(output, 0x02, ByteArray(0))
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "RFCOMM 客户端处理异常：${e.message}", e)
+        } finally {
+            onPeerEvent?.invoke(RfcommPeerEvent.DISCONNECTED)
         }
     }
 
@@ -242,8 +250,7 @@ class WatchKeyRfcommServer(
     companion object {
         private const val TAG = "WatchKeyRfcomm"
         private const val SERVICE_NAME = "WatchKeyRfcomm"
-        private const val CLIENT_TIMEOUT_MS = 18_000L
-        val RFCOMM_SERVICE_UUID: UUID =
-            UUID.fromString("7d2a0021-8f3b-4c91-a2d0-123456789abc")
+        const val DEFAULT_CLIENT_TIMEOUT_MS = 18_000L
+        val RFCOMM_SERVICE_UUID: UUID = UUID.fromString("7d2a0021-8f3b-4c91-a2d0-123456789abc")
     }
 }

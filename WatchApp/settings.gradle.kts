@@ -23,4 +23,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "WatchKey"
-include(":app")
+include(":watchkey-core")
+include(":app-watch-oppo")
+include(":app-watch-wearos-android")

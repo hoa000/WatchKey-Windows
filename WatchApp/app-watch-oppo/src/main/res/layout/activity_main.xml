@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black"
+    tools:theme="@style/Theme.WatchKey">
+
+    <!-- OPPO 官方圆表标题栏（含弧形时间） -->
+    <com.heytap.wearable.support.widget.HeyMainTitleBar
+        android:id="@+id/title_bar"
+        android:layout_width="match_parent"
+        android:layout_height="60dp"
+        app:heyShowClock="true"
+        app:heyText="WatchKey"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- 固定高度状态区：永不换行、永不挤压下方按钮 -->
+    <LinearLayout
+        android:id="@+id/status_zone"
+        android:layout_width="0dp"
+        android:layout_height="44dp"
+        android:layout_marginStart="28dp"
+        android:layout_marginEnd="28dp"
+        android:layout_marginTop="4dp"
+        android:gravity="center"
+        android:orientation="vertical"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/title_bar">
+
+        <!-- 主状态：彩色圆点 + 极简 3-4 字（与电脑交互/服务态） -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="22dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/view_status_dot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_status_dot" />
+
+            <TextView
+                android:id="@+id/tv_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:text="已关闭"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- 副状态：手表佩戴态 · 电脑绑定态 -->
+        <TextView
+            android:id="@+id/tv_sub_status"
+            android:layout_width="match_parent"
+            android:layout_height="18dp"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:singleLine="true"
+            android:text="未运行"
+            android:textColor="#9A9A9A"
+            android:textSize="11.5sp" />
+    </LinearLayout>
+
+    <!-- 绝对锚定居中的主按钮：无论状态文字如何变化，位置纹丝不动 -->
+    <com.heytap.wearable.support.widget.HeyShapeButton
+        android:id="@+id/btn_start"
+        style="@style/HeySmallShapeButtonStyle"
+        android:layout_width="132dp"
+        android:layout_height="42dp"
+        android:text="开启"
+        app:layout_constraintBottom_toTopOf="@id/row_confirm_popup"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/status_zone"
+        app:layout_constraintVertical_bias="0.5" />
+
+    <!-- 底部安全区内固定锚定的弹窗开关 -->
+    <LinearLayout
+        android:id="@+id/row_confirm_popup"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="24dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:text="确认弹窗"
+            android:textColor="#CCCCCC"
+            android:textSize="12sp" />
+
+        <com.heytap.wearable.support.widget.HeySwitch
+            android:id="@+id/switch_confirm_popup"
+            style="@style/HeySwitchStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content" />
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

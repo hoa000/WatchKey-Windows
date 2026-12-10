@@ -8,9 +8,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
-import android.bluetooth.le.AdvertiseCallback
-import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -24,10 +21,18 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.os.ParcelUuid
+import android.os.Looper
 import android.util.Log
-import java.util.UUID
+import com.watchkey.core.ConfirmationResult
+import com.watchkey.core.GateDecision
+import com.watchkey.core.PresenceGate
+import com.watchkey.core.RfcommPeerEvent
+import com.watchkey.core.WatchKeyBleAdvertiser
+import com.watchkey.core.WatchKeyKeyManager
+import com.watchkey.core.WatchKeyRfcommServer
+import com.watchkey.core.WatchKeyVaultKeyManager
 
 /**
  * WatchKey 后台前台服务。
@@ -41,7 +46,7 @@ import java.util.UUID
 class WatchKeyService : Service() {
 
     private var advertiser: BluetoothLeAdvertiser? = null
-    private var advertiseCallback: AdvertiseCallback? = null
+    private val bleBeacon = WatchKeyBleAdvertiser(WatchKeyBleAdvertiser.DEVICE_TYPE_WATCH)
     private var isAdvertising = false
     private var isStarting = false
     private var isServiceActive = false
@@ -56,7 +61,16 @@ class WatchKeyService : Service() {
     @Volatile
     private var isOnWrist = true
 
-    private val serviceUuid = UUID.fromString(GATT_SERVICE_UUID)
+    @Volatile
+    private var isPcConnected = false
+
+    @Volatile
+    private var lastUnlockedAtMs = 0L
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val refreshAfterUnlockRunnable = Runnable {
+        if (isServiceActive) publishCurrentUiState()
+    }
 
     private var unlockReceiverRegistered = false
     private val unlockReceiver = object : BroadcastReceiver() {
@@ -81,6 +95,7 @@ class WatchKeyService : Service() {
                         Log.i("WatchKeyGate", "离腕且未充电，暂停 BLE 广播省电")
                         pauseAdvertisingForOffWrist()
                     }
+                    publishCurrentUiState()
                 }
             }
         }
@@ -109,20 +124,15 @@ class WatchKeyService : Service() {
                 if (isServiceActive) {
                     if (!isCharging()) {
                         pauseAdvertisingForOffWrist()
-                        publishState(true, "手表已离腕\n已暂停广播省电")
-                        updateNotification("手表已离腕，已暂停广播省电")
-                    } else {
-                        publishState(true, "手表离腕充电中\n已暂停解锁授权")
-                        updateNotification("手表离腕充电中，已暂停解锁授权")
                     }
+                    publishCurrentUiState()
                 }
             } else if (changed && isServiceActive) {
                 resumeAdvertisingIfNeeded()
                 if (isSigningAllowed()) {
-                    publishState(true, "手表已佩戴\nRFCOMM 极速就绪")
-                    updateNotification("手表已佩戴，RFCOMM 极速就绪")
                     startRfcommServer()
                 }
+                publishCurrentUiState()
             }
         }
 
@@ -147,7 +157,7 @@ class WatchKeyService : Service() {
     ): Int {
         if (intent?.action == ACTION_STOP) {
             stopAllInternal()
-            publishState(false, "广播已停止")
+            publishState(false, "已关闭", buildSubStatus(false), COLOR_GRAY)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
@@ -159,12 +169,12 @@ class WatchKeyService : Service() {
         }
 
         if (!promoteToForeground()) {
-            publishState(false, "无法创建前台服务通知，请检查系统通知设置")
+            publishState(false, "启动失败", "请检查通知权限", COLOR_RED)
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        publishState(true, "正在启动广播与 RFCOMM…")
+        publishState(true, "启动中…", buildSubStatus(true), COLOR_BLUE)
         startBeaconAndRfcomm()
         return START_STICKY
     }
@@ -236,7 +246,7 @@ class WatchKeyService : Service() {
     }
 
     private fun startAdvertisingInternal() {
-        if (isAdvertising || advertiseCallback != null) return
+        if (isAdvertising) return
 
         val currentAdvertiser = advertiser
         if (currentAdvertiser == null) {
@@ -245,37 +255,24 @@ class WatchKeyService : Service() {
         }
 
         try {
-            val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                .setConnectable(false)
-                .build()
-
-            val data = AdvertiseData.Builder()
-                .addServiceUuid(ParcelUuid(serviceUuid))
-                .setIncludeDeviceName(false)
-                .build()
-
-            val callback = object : AdvertiseCallback() {
-                override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            bleBeacon.start(
+                bleAdvertiser = currentAdvertiser,
+                isCharging = !isOnWrist && isCharging(),
+                isOnDemand = false,
+                onSuccess = {
                     isAdvertising = true
                     isStarting = false
                     isServiceActive = true
                     isPausedForOffWrist = false
 
-                    publishState(true, "广播运行中\nRFCOMM 极速就绪")
-                    updateNotification("正在广播（RFCOMM 极速就绪）…")
                     startPresenceGating()
                     startRfcommServer()
+                    publishCurrentUiState()
+                },
+                onFailure = { errorCode ->
+                    failAndStop("广播失败", "错误码 $errorCode")
                 }
-
-                override fun onStartFailure(errorCode: Int) {
-                    failAndStop("BLE 广播启动失败，错误代码：$errorCode")
-                }
-            }
-
-            advertiseCallback = callback
-            currentAdvertiser.startAdvertising(settings, data, callback)
+            )
         } catch (e: SecurityException) {
             failAndStop("蓝牙权限不足：${e.message ?: "请重新授权"}")
         } catch (e: Exception) {
@@ -299,24 +296,16 @@ class WatchKeyService : Service() {
         return advertiseGranted && connectGranted
     }
 
-    private fun failAndStop(message: String) {
+    private fun failAndStop(title: String, detail: String = "请检查蓝牙与权限") {
         stopAllInternal()
-        publishState(false, message)
+        publishState(false, title, detail, COLOR_RED)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun stopAllInternal() {
-        val currentAdvertiser = advertiser
-        val currentCallback = advertiseCallback
-        if (currentAdvertiser != null && currentCallback != null) {
-            try {
-                currentAdvertiser.stopAdvertising(currentCallback)
-            } catch (_: Exception) {
-            }
-        }
+        bleBeacon.stop()
         advertiser = null
-        advertiseCallback = null
         isAdvertising = false
         isStarting = false
         isServiceActive = false
@@ -337,15 +326,7 @@ class WatchKeyService : Service() {
     }
 
     private fun pauseAdvertisingForOffWrist() {
-        val currentAdvertiser = advertiser
-        val currentCallback = advertiseCallback
-        if (currentAdvertiser != null && currentCallback != null) {
-            try {
-                currentAdvertiser.stopAdvertising(currentCallback)
-            } catch (_: Exception) {
-            }
-        }
-        advertiseCallback = null
+        bleBeacon.stop()
         isAdvertising = false
         isPausedForOffWrist = true
     }
@@ -358,9 +339,86 @@ class WatchKeyService : Service() {
 
     private fun startRfcommServer() {
         if (rfcommServer != null) return
-        val server = WatchKeyRfcommServer(this) { isSigningAllowed() }
+        val gate = object : PresenceGate {
+            override fun canSignBase(): Boolean = isSigningAllowed()
+
+            override fun evaluateUnwrap(): GateDecision {
+                if (!isSigningAllowed()) return GateDecision.DENY
+                val needConfirm = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getBoolean(KEY_CONFIRM_UNLOCK_POPUP, false)
+                // If hardware lacks LLOB sensor, degrade safely to mandatory tap confirmation.
+                return if (needConfirm || !offBodyRegistered) {
+                    GateDecision.REQUIRE_USER_CONFIRM
+                } else {
+                    GateDecision.ALLOW_SILENT
+                }
+            }
+
+            override fun requestConfirmation(decision: GateDecision): ConfirmationResult {
+                val approved = WatchKeyConfirmCoordinator.requestUserConfirmation(this@WatchKeyService)
+                return ConfirmationResult(
+                    approved = approved,
+                    responseFlags = if (approved) WatchKeyVaultKeyManager.FLAG_USER_CONFIRMED else 0x00
+                )
+            }
+        }
+        val server = WatchKeyRfcommServer(
+            context = this,
+            gate = gate,
+            onPeerEvent = { ev ->
+                when (ev) {
+                    RfcommPeerEvent.CONNECTED -> {
+                        isPcConnected = true
+                        publishCurrentUiState()
+                    }
+                    RfcommPeerEvent.UNLOCKED -> {
+                        lastUnlockedAtMs = System.currentTimeMillis()
+                        publishCurrentUiState()
+                        uiHandler.removeCallbacks(refreshAfterUnlockRunnable)
+                        uiHandler.postDelayed(refreshAfterUnlockRunnable, 8_000L)
+                    }
+                    RfcommPeerEvent.ENROLLED -> {
+                        publishCurrentUiState()
+                    }
+                    RfcommPeerEvent.DISCONNECTED -> {
+                        isPcConnected = false
+                        publishCurrentUiState()
+                    }
+                }
+            }
+        )
         rfcommServer = server
         server.start()
+    }
+
+    private fun buildSubStatus(running: Boolean): String {
+        val paired = WatchKeyVaultKeyManager.getBoundPcPublicKey(this) != null
+        val pcText = if (paired) "已配对" else "未配对"
+        if (!running) return "手表待机 · $pcText"
+        val watchText = when {
+            !isOnWrist && isCharging() -> "离腕充电"
+            !isOnWrist -> "离腕省电"
+            else -> "在腕"
+        }
+        return "$watchText · $pcText"
+    }
+
+    private fun publishCurrentUiState() {
+        if (!isServiceActive) {
+            publishState(false, "已关闭", buildSubStatus(false), COLOR_GRAY)
+            return
+        }
+        val recentlyUnlocked = (System.currentTimeMillis() - lastUnlockedAtMs) in 0..8_000L
+        val (title, color) = when {
+            !isOnWrist && isCharging() -> "充电暂停" to COLOR_BLUE
+            !isOnWrist -> "已离腕" to COLOR_YELLOW
+            recentlyUnlocked -> "刚刚解锁" to COLOR_GREEN
+            isPcConnected -> "电脑已连" to COLOR_BLUE
+            else -> "已就绪" to COLOR_GREEN
+        }
+        val sub = buildSubStatus(true)
+        publishState(true, title, sub, color)
+        updateNotification("$title · $sub")
     }
 
     private fun stopRfcommServer() {
@@ -464,10 +522,14 @@ class WatchKeyService : Service() {
 
     private fun publishState(
         running: Boolean,
-        status: String
+        status: String,
+        subStatus: String = buildSubStatus(running),
+        dotColor: Int = if (running) COLOR_GREEN else COLOR_GRAY
     ) {
         runtimeRunning = running
         runtimeStatus = status
+        runtimeSubStatus = subStatus
+        runtimeDotColor = dotColor
 
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
@@ -479,6 +541,8 @@ class WatchKeyService : Service() {
             setPackage(packageName)
             putExtra(EXTRA_RUNNING, running)
             putExtra(EXTRA_STATUS, status)
+            putExtra(EXTRA_SUB_STATUS, subStatus)
+            putExtra(EXTRA_DOT_COLOR, dotColor)
         }
         sendBroadcast(intent)
     }
@@ -524,7 +588,7 @@ class WatchKeyService : Service() {
         }
 
         return builder
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_indicator_watchkey)
             .setContentTitle("WatchKey")
             .setContentText(message)
             .setCategory(Notification.CATEGORY_WORKOUT)
@@ -542,13 +606,20 @@ class WatchKeyService : Service() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(refreshAfterUnlockRunnable)
         stopAllInternal()
         runtimeServiceActive = false
-        publishState(false, "后台广播服务已结束")
+        publishState(false, "已关闭", buildSubStatus(false), COLOR_GRAY)
         super.onDestroy()
     }
 
     companion object {
+        const val COLOR_GREEN = 0xFF33B054.toInt()
+        const val COLOR_BLUE = 0xFF1F8AFD.toInt()
+        const val COLOR_YELLOW = 0xFFFAC637.toInt()
+        const val COLOR_RED = 0xFFED4735.toInt()
+        const val COLOR_GRAY = 0xFF888888.toInt()
+
         @Volatile
         var runtimeServiceActive = false
 
@@ -556,7 +627,13 @@ class WatchKeyService : Service() {
         var runtimeRunning = false
 
         @Volatile
-        var runtimeStatus = "尚未开始广播"
+        var runtimeStatus = "已关闭"
+
+        @Volatile
+        var runtimeSubStatus = "未运行"
+
+        @Volatile
+        var runtimeDotColor = COLOR_GRAY
 
         const val ACTION_START = "com.watchkey.app.action.START_BROADCAST"
         const val ACTION_STOP = "com.watchkey.app.action.STOP_BROADCAST"
@@ -564,6 +641,8 @@ class WatchKeyService : Service() {
 
         const val EXTRA_RUNNING = "extra_running"
         const val EXTRA_STATUS = "extra_status"
+        const val EXTRA_SUB_STATUS = "extra_sub_status"
+        const val EXTRA_DOT_COLOR = "extra_dot_color"
 
         const val PREFS_NAME = "watchkey_service_state"
         const val KEY_RUNNING = "key_running"

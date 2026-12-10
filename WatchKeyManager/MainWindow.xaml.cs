@@ -16,16 +16,14 @@ namespace WatchKeyManager;
 public partial class MainWindow : FluentWindow
 {
     private readonly DispatcherTimer _pollTimer;
-    private readonly Forms.NotifyIcon _trayIcon;
-    private readonly Forms.ToolStripMenuItem _trayAutoLockItem;
     private readonly SnackbarService _snackbarService;
     private readonly ContentDialogService _dialogService;
 
+    private WatchKeyDeviceRegistry _reg = new();
+    private string _selectedDeviceId = "";
     private WatchKeyConfig _cfg = new();
     private WatchKeyLiveStatus? _lastLive;
     private bool _loadingUi = true;
-    private bool _reallyExit;
-    private bool _lastTrayConnected;
     private bool _refreshInFlight;
 
     public MainWindow(bool startMinimized)
@@ -41,79 +39,22 @@ public partial class MainWindow : FluentWindow
         TglAutoStart.IsChecked = WatchKeyBackend.IsAutoStartEnabled();
         TglCpReg.IsChecked = WatchKeyBackend.IsCredentialProviderRegistered();
 
-        _trayIcon = new Forms.NotifyIcon
-        {
-            Text = "WatchKey",
-            Icon = WatchKeyBackend.GetCachedWatchTrayIcon(false),
-            Visible = true
-        };
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 WatchKey", null, (_, _) => ShowMainWindow());
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        _trayAutoLockItem = new Forms.ToolStripMenuItem("离开自动锁屏") { CheckOnClick = true, Checked = _cfg.AutoLock };
-        _trayAutoLockItem.Click += (_, _) =>
-        {
-            _cfg.AutoLock = _trayAutoLockItem.Checked;
-            _loadingUi = true;
-            TglAutoLock.IsChecked = _cfg.AutoLock;
-            _loadingUi = false;
-            SaveConfigAndRestartSilent("已更新设置");
-        };
-        menu.Items.Add(_trayAutoLockItem);
-        menu.Items.Add("重启服务", null, (_, _) => Task.Run(() => WatchKeyBackend.ControlService("restart")));
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) =>
-        {
-            _reallyExit = true;
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
-            WatchKeyBackend.DisposeCachedTrayIcons();
-            System.Windows.Application.Current.Shutdown();
-        });
-        _trayIcon.ContextMenuStrip = menu;
-        _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
-
         _pollTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(startMinimized ? 4000 : 1500)
+            Interval = TimeSpan.FromMilliseconds(1500)
         };
         _pollTimer.Tick += async (_, _) => await RefreshLiveStateAsync();
         _pollTimer.Start();
         _ = RefreshLiveStateAsync();
-
-        if (startMinimized)
-        {
-            Hide();
-        }
-        else
-        {
-            RefreshLogs();
-        }
-    }
-
-    private void ShowMainWindow()
-    {
-        Show();
-        WindowState = WindowState.Normal;
-        Activate();
-        _pollTimer.Interval = TimeSpan.FromMilliseconds(1500);
-        _ = RefreshLiveStateAsync();
+        RefreshLogs();
     }
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!_reallyExit)
-        {
-            e.Cancel = true;
-            Hide();
-            _pollTimer.Interval = TimeSpan.FromMilliseconds(4000);
-            return;
-        }
+        // Close completely to release all WPF memory; lightweight WatchKeyTray.exe stays resident (~1.5 MB).
         _pollTimer.Stop();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-        WatchKeyBackend.DisposeCachedTrayIcons();
         base.OnClosing(e);
+        System.Windows.Application.Current.Shutdown();
     }
 
     private void Notify(string title, string message, ControlAppearance appearance = ControlAppearance.Success)
@@ -124,10 +65,72 @@ public partial class MainWindow : FluentWindow
         _snackbarService.Show(title, message, appearance, new SymbolIcon(icon), TimeSpan.FromSeconds(2.5));
     }
 
+    private WatchKeyDeviceEntry? GetSelectedDevice()
+    {
+        if (_reg.Devices.Count == 0) return null;
+        return _reg.Devices.FirstOrDefault(d => d.DeviceId == _selectedDeviceId) ?? _reg.Devices[0];
+    }
+
+    private void RefreshDeviceComboLabels()
+    {
+        if (CmbDevices == null) return;
+        bool prevLoading = _loadingUi;
+        _loadingUi = true;
+        int selIdx = 0;
+        CmbDevices.Items.Clear();
+        for (int i = 0; i < _reg.Devices.Count; i++)
+        {
+            var d = _reg.Devices[i];
+            if (d.DeviceId == _selectedDeviceId) selIdx = i;
+            var liveDev = _lastLive?.Devices?.FirstOrDefault(x => x.DeviceId == d.DeviceId);
+            string sig = (liveDev != null && liveDev.LastSeenAgeMs >= 0 && liveDev.LastSeenAgeMs < 15000 && liveDev.SmoothedRssi > -120)
+                ? $"{liveDev.SmoothedRssi} dBm"
+                : "离线";
+            string role = i == 0 ? "主优先" : $"备用 #{i + 1}";
+            string kind = d.DeviceType == "phone" ? "手机" : "手表";
+            CmbDevices.Items.Add($"[{role}] {d.Name}（{kind} · {d.Address} · {sig}）");
+        }
+        if (CmbDevices.Items.Count > 0)
+        {
+            CmbDevices.SelectedIndex = selIdx;
+            _selectedDeviceId = _reg.Devices[selIdx].DeviceId;
+            LblDeviceSummary.Text = $"共 {_reg.Devices.Count} 台设备 · 选中设备后下方阈值与校准即针对该设备生效";
+        }
+        else
+        {
+            LblDeviceSummary.Text = "尚未配对设备，点击右侧「添加设备」完成配对";
+        }
+        _loadingUi = prevLoading;
+    }
+
     private void LoadConfigToUi()
     {
         _loadingUi = true;
-        _cfg = WatchKeyBackend.LoadConfig();
+        _reg = WatchKeyBackend.LoadRegistry();
+        if (string.IsNullOrEmpty(_selectedDeviceId) && _reg.Devices.Count > 0)
+        {
+            _selectedDeviceId = _reg.Devices[0].DeviceId;
+        }
+
+        var dev = GetSelectedDevice();
+        _cfg = new WatchKeyConfig
+        {
+            WatchBtAddr = dev?.Address ?? "",
+            NearRssi = dev?.NearRssi ?? -62,
+            PreconnectRssi = (dev?.NearRssi ?? -62) - 10,
+            FarRssi = dev?.FarRssi ?? -80,
+            NearSamples = dev?.NearSamples ?? 2,
+            FarSamples = dev?.FarSamples ?? 4,
+            FarTimeoutSec = dev?.FarTimeoutSec ?? 10,
+            LockGraceSec = dev?.LockGraceSec ?? 3,
+            AutoLockIdleSec = _reg.Global.AutoLockIdleSec,
+            PostLockCooldownSec = _reg.Global.PostLockCooldownSec,
+            RetryCooldownSec = _reg.Global.RetryCooldownSec,
+            GrantTtlSec = _reg.Global.GrantTtlSec,
+            MaxRttMs = _reg.Global.MaxRttMsSilent,
+            AutoLock = _reg.Global.AutoLock,
+            AutoSubmit = _reg.Global.AutoSubmit
+        };
 
         TglAutoLock.IsChecked = _cfg.AutoLock;
         TglAutoSubmit.IsChecked = _cfg.AutoSubmit;
@@ -138,7 +141,6 @@ public partial class MainWindow : FluentWindow
         SldFar.Value = _cfg.FarRssi;
         NumFar.Value = _cfg.FarRssi;
 
-        TxtBtAddr.Text = _cfg.WatchBtAddr;
         NumAutoLockIdle.Value = _cfg.AutoLockIdleSec;
         NumNearSamples.Value = _cfg.NearSamples;
         NumFarSamples.Value = _cfg.FarSamples;
@@ -148,6 +150,7 @@ public partial class MainWindow : FluentWindow
         NumGrantTtl.Value = _cfg.GrantTtlSec;
         NumMaxRtt.Value = _cfg.MaxRttMs;
 
+        RefreshDeviceComboLabels();
         UpdatePresetHighlight();
         PendingBar.Visibility = Visibility.Collapsed;
         _loadingUi = false;
@@ -167,7 +170,6 @@ public partial class MainWindow : FluentWindow
         _cfg.NearRssi = (int)Math.Round(SldNear.Value);
         _cfg.PreconnectRssi = _cfg.NearRssi - 10;
         _cfg.FarRssi = (int)Math.Round(SldFar.Value);
-        _cfg.WatchBtAddr = TxtBtAddr.Text.Trim();
         _cfg.AutoLockIdleSec = (int)(NumAutoLockIdle.Value ?? 15);
         _cfg.NearSamples = (int)(NumNearSamples.Value ?? 2);
         _cfg.FarSamples = (int)(NumFarSamples.Value ?? 4);
@@ -208,6 +210,7 @@ public partial class MainWindow : FluentWindow
         {
             var (exists, status, live, hasVault) = await Task.Run(() =>
             {
+                WatchKeyBackend.WriteUserInputTelemetry();
                 var svc = WatchKeyBackend.GetServiceState();
                 var st = WatchKeyBackend.ReadLiveStatus();
                 bool vault = File.Exists(WatchKeyBackend.VaultPath);
@@ -224,7 +227,6 @@ public partial class MainWindow : FluentWindow
                 {
                     watchSeen = true;
                     string desc = DescribeDistance(live.SmoothedRssi);
-                    _trayIcon.Text = $"WatchKey · 手表{desc} ({live.SmoothedRssi} dBm)";
                     if (IsVisible)
                     {
                         LblHeroSub.Text = $"已检测到手表 · 信号 {live.SmoothedRssi} dBm（{desc}）";
@@ -233,7 +235,6 @@ public partial class MainWindow : FluentWindow
                 }
                 else
                 {
-                    _trayIcon.Text = "WatchKey · 未检测到手表";
                     if (IsVisible)
                     {
                         LblHeroSub.Text = live.BleStatus == 4 ? "电脑蓝牙未开启" : "未检测到手表，请佩戴手表并靠近电脑";
@@ -243,18 +244,11 @@ public partial class MainWindow : FluentWindow
             }
             else
             {
-                _trayIcon.Text = "WatchKey · 已暂停";
                 if (IsVisible)
                 {
-                    LblHeroSub.Text = "后台解锁服务已暂停，可在「账户与系统 → 故障排查」中启动";
+                    LblHeroSub.Text = "后台解锁服务已暂停，可在「系统与日志」中启动";
                     LblCalibLive.Text = "后台服务未运行";
                 }
-            }
-
-            if (watchSeen != _lastTrayConnected)
-            {
-                _lastTrayConnected = watchSeen;
-                _trayIcon.Icon = WatchKeyBackend.GetCachedWatchTrayIcon(watchSeen);
             }
 
             if (IsVisible)
@@ -265,7 +259,12 @@ public partial class MainWindow : FluentWindow
                 SideStatusLine.Text = running ? "运行正常" : "已暂停";
                 BtnToggleSvc.Content = running ? "暂停服务" : "启动服务";
                 UpdateSignalBars(live?.SmoothedRssi ?? -127, watchSeen);
-                LblSecVaultState.Text = hasVault ? "已加密保存（仅本机与配对手表可解开）" : "尚未设置，点击右侧按钮保存电脑密码";
+                LblSecVaultState.Text = hasVault ? "已加密保存（仅本机与配对设备可解开）" : "尚未设置，点击右侧按钮保存电脑密码";
+                UpdateOnboardingCard(hasVault);
+                if (PageDistance.Visibility == Visibility.Visible && CmbDevices != null && !CmbDevices.IsDropDownOpen)
+                {
+                    RefreshDeviceComboLabels();
+                }
             }
         }
         finally
@@ -284,11 +283,35 @@ public partial class MainWindow : FluentWindow
         TxtLogs.ScrollToEnd();
     }
 
-    private void Nav_Click(object sender, RoutedEventArgs e)
+    private void UpdateOnboardingCard(bool hasVault)
     {
-        if (sender is not Wpf.Ui.Controls.Button btn) return;
-        string tag = btn.Tag?.ToString() ?? "Home";
+        if (CardOnboarding == null) return;
+        bool hasDevice = _reg.Devices.Count > 0;
+        bool hasCp = WatchKeyBackend.IsCredentialProviderRegistered();
 
+        if (hasDevice && hasVault && hasCp)
+        {
+            CardOnboarding.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        CardOnboarding.Visibility = Visibility.Visible;
+        LblStepPair.Text = hasDevice ? "✅ 1. 已配对解锁设备" : "1. 配对你的手表设备";
+        BtnStepPair.Content = hasDevice ? "管理设备" : "去配对";
+        BtnStepPair.Appearance = hasDevice ? ControlAppearance.Secondary : ControlAppearance.Primary;
+
+        LblStepVault.Text = hasVault ? "✅ 2. 已加密保存电脑登录密码" : "2. 加密保存电脑登录密码";
+        BtnStepVault.Content = hasVault ? "已保存" : "保存密码";
+        BtnStepVault.Appearance = (!hasVault && hasDevice) ? ControlAppearance.Primary : ControlAppearance.Secondary;
+
+        LblStepCp.Text = hasCp ? "✅ 3. 已开启 Windows 锁屏解锁支持" : "3. 开启 Windows 锁屏解锁支持";
+        BtnStepCp.Content = hasCp ? "已开启" : "一键开启";
+        BtnStepCp.IsEnabled = !hasCp;
+        BtnStepCp.Appearance = (!hasCp && hasDevice && hasVault) ? ControlAppearance.Primary : ControlAppearance.Secondary;
+    }
+
+    private void SwitchToTab(string tag)
+    {
         NavHome.Appearance = tag == "Home" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
         NavDistance.Appearance = tag == "Distance" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
         NavSecurity.Appearance = tag == "Security" ? ControlAppearance.Secondary : ControlAppearance.Transparent;
@@ -300,12 +323,62 @@ public partial class MainWindow : FluentWindow
         if (tag == "Security") RefreshLogs();
     }
 
+    private void BtnStepPair_Click(object sender, RoutedEventArgs e)
+    {
+        SwitchToTab("Distance");
+        if (_reg.Devices.Count == 0)
+        {
+            BtnAddDevice_Click(sender, e);
+        }
+    }
+
+    private void BtnStepCp_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            WatchKeyBackend.RegisterCredentialProvider();
+            TglCpReg.IsChecked = true;
+            Notify("已开启锁屏支持", "锁屏时手表靠近即可自动解锁。");
+            RefreshLiveState();
+        }
+        catch (Exception ex)
+        {
+            Notify("开启失败", ex.Message, ControlAppearance.Danger);
+        }
+    }
+
+    private void Nav_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Wpf.Ui.Controls.Button btn) return;
+        SwitchToTab(btn.Tag?.ToString() ?? "Home");
+    }
+
     private void SaveConfigAndRestartSilent(string title)
     {
         try
         {
+            _reg.Global.AutoLock = _cfg.AutoLock;
+            _reg.Global.AutoLockIdleSec = _cfg.AutoLockIdleSec;
+            _reg.Global.AutoSubmit = _cfg.AutoSubmit;
+            _reg.Global.PostLockCooldownSec = _cfg.PostLockCooldownSec;
+            _reg.Global.RetryCooldownSec = _cfg.RetryCooldownSec;
+            _reg.Global.GrantTtlSec = _cfg.GrantTtlSec;
+            _reg.Global.MaxRttMsSilent = _cfg.MaxRttMs;
+
+            var dev = GetSelectedDevice();
+            if (dev != null)
+            {
+                dev.Address = _cfg.WatchBtAddr.Trim();
+                dev.NearRssi = _cfg.NearRssi;
+                dev.FarRssi = _cfg.FarRssi;
+                dev.NearSamples = _cfg.NearSamples;
+                dev.FarSamples = _cfg.FarSamples;
+                dev.FarTimeoutSec = _cfg.FarTimeoutSec;
+                dev.LockGraceSec = _cfg.LockGraceSec;
+            }
+
+            WatchKeyBackend.SaveRegistry(_reg);
             WatchKeyBackend.SaveConfig(_cfg);
-            _trayAutoLockItem.Checked = _cfg.AutoLock;
             Task.Run(() =>
             {
                 bool reloaded = WatchKeyBackend.NotifyServiceConfigReload();
@@ -325,6 +398,161 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             Notify("保存失败", ex.Message, ControlAppearance.Danger);
+        }
+    }
+
+    private void CmbDevices_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingUi || CmbDevices.SelectedIndex < 0 || CmbDevices.SelectedIndex >= _reg.Devices.Count) return;
+        _selectedDeviceId = _reg.Devices[CmbDevices.SelectedIndex].DeviceId;
+        LoadConfigToUi();
+    }
+
+    private void BtnPromoteDevice_Click(object sender, RoutedEventArgs e)
+    {
+        var dev = GetSelectedDevice();
+        if (dev == null || _reg.Devices.Count < 2)
+        {
+            Notify("无需调整", "当前只有 1 台设备或未选择设备。");
+            return;
+        }
+        int minPrio = _reg.Devices.Min(d => d.Priority);
+        dev.Priority = Math.Max(1, minPrio - 10);
+        _reg.Devices.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+        for (int i = 0; i < _reg.Devices.Count; i++) _reg.Devices[i].Priority = (i + 1) * 10;
+        RefreshDeviceComboLabels();
+        SaveConfigAndRestartSilent($"已将「{dev.Name}」设为主优先设备");
+    }
+
+    private async void BtnAddDevice_Click(object sender, RoutedEventArgs e)
+    {
+        var pairedBt = await Task.Run(() => WatchKeyBackend.GetPairedBluetoothDevices());
+
+        var btCombo = new System.Windows.Controls.ComboBox { Margin = new Thickness(0, 4, 0, 10) };
+        var nameBox = new Wpf.Ui.Controls.TextBox { Text = "WatchKey 手表", Margin = new Thickness(0, 4, 0, 10) };
+        var addrBox = new Wpf.Ui.Controls.TextBox { PlaceholderText = "例如 AA:BB:CC:DD:EE:FF", Margin = new Thickness(0, 4, 0, 10) };
+        var idPubBox = new Wpf.Ui.Controls.TextBox { Text = WatchKeyBackend.IdPubPath, Margin = new Thickness(0, 4, 0, 4) };
+
+        if (pairedBt.Count > 0)
+        {
+            foreach (var item in pairedBt)
+            {
+                btCombo.Items.Add($"{item.Name}（{item.Address}）");
+            }
+            btCombo.Items.Add("手动输入蓝牙地址...");
+            btCombo.SelectionChanged += (_, _) =>
+            {
+                int idx = btCombo.SelectedIndex;
+                if (idx >= 0 && idx < pairedBt.Count)
+                {
+                    nameBox.Text = pairedBt[idx].Name;
+                    addrBox.Text = pairedBt[idx].Address;
+                }
+            };
+            btCombo.SelectedIndex = 0;
+        }
+        else
+        {
+            btCombo.Items.Add("未检测到已配对蓝牙设备，请先在 Windows 蓝牙配对或手动输入");
+            btCombo.SelectedIndex = 0;
+            btCombo.IsEnabled = false;
+        }
+
+        var advExpander = new Expander
+        {
+            Header = "高级：自定义设备身份公钥路径 (.der)",
+            IsExpanded = false,
+            Margin = new Thickness(0, 2, 0, 0),
+            Content = idPubBox
+        };
+
+        var panel = new StackPanel { Width = 380 };
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "1. 选择已与电脑蓝牙配对的手表", FontSize = 12, Opacity = 0.75 });
+        panel.Children.Add(btCombo);
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "2. 设备显示名称", FontSize = 12, Opacity = 0.75 });
+        panel.Children.Add(nameBox);
+        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "3. 蓝牙 MAC 地址（选好设备后自动填入）", FontSize = 12, Opacity = 0.75 });
+        panel.Children.Add(addrBox);
+        panel.Children.Add(advExpander);
+
+        var dialog = new ContentDialog
+        {
+            Title = "添加新的手表设备",
+            Content = panel,
+            PrimaryButtonText = "配对并添加",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        if (await _dialogService.ShowAsync(dialog, CancellationToken.None) != ContentDialogResult.Primary) return;
+
+        string name = nameBox.Text.Trim();
+        string addr = addrBox.Text.Trim();
+        string idPub = idPubBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name) || !WatchKeyBackend.IsValidBtAddr(addr) || !File.Exists(idPub))
+        {
+            Notify("参数无效", "请检查设备名称、蓝牙 MAC 地址及公钥文件是否存在。", ControlAppearance.Danger);
+            return;
+        }
+
+        string existingDevId = _reg.Devices.FirstOrDefault()?.DeviceId ?? "";
+        Notify("正在配对新设备", "请保持新设备佩戴、解锁并靠近电脑...");
+        var (rc, _, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(
+            new[] { "enroll", "--addr", addr, "--name", name, "--type", "watch", "--id-pub", idPub }));
+        if (rc != 0)
+        {
+            Notify("配对失败", string.IsNullOrWhiteSpace(stderr) ? "请确认设备已蓝牙连接且处于广播状态。" : stderr, ControlAppearance.Danger);
+            return;
+        }
+
+        LoadConfigToUi();
+        var added = _reg.Devices.FirstOrDefault(d => d.Address.Equals(addr, StringComparison.OrdinalIgnoreCase));
+        if (added != null && !string.IsNullOrEmpty(existingDevId) && existingDevId != added.DeviceId)
+        {
+            var (slotRc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(
+                new[] { "add-device-slot", "--from-device", existingDevId, "--to-device", added.DeviceId }));
+            if (slotRc == 0)
+            {
+                WatchKeyBackend.NotifyServiceConfigReload();
+                Notify("添加成功", $"「{name}」已配对并自动完成免密码保险库授权！");
+                return;
+            }
+        }
+
+        WatchKeyBackend.NotifyServiceConfigReload();
+        Notify("配对成功", $"「{name}」已加入列表，请点击下方「修改 / 保存密码」同步保险库。");
+    }
+
+    private async void BtnRevokeDevice_Click(object sender, RoutedEventArgs e)
+    {
+        var dev = GetSelectedDevice();
+        if (dev == null) return;
+
+        var dialog = new ContentDialog
+        {
+            Title = $"删除设备「{dev.Name}」？",
+            Content = new System.Windows.Controls.TextBlock
+            {
+                Text = "删除后该设备将立即失去解锁权限（其保险库加密槽将被移除）。\n\n如果该设备已丢失或被盗，建议删除后再点击下方「修改 / 保存密码」重新保存一次密码，以轮换底层加密密钥。",
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 380
+            },
+            PrimaryButtonText = "确认删除",
+            CloseButtonText = "取消"
+        };
+        if (await _dialogService.ShowAsync(dialog, CancellationToken.None) != ContentDialogResult.Primary) return;
+
+        var (rc, _, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(
+            new[] { "revoke-device", "--device-id", dev.DeviceId }));
+        if (rc == 0)
+        {
+            _selectedDeviceId = "";
+            LoadConfigToUi();
+            WatchKeyBackend.NotifyServiceConfigReload();
+            Notify("已删除设备", $"「{dev.Name}」已从配对列表和保险库中移除。");
+        }
+        else
+        {
+            Notify("删除失败", string.IsNullOrWhiteSpace(stderr) ? "请检查日志。" : stderr, ControlAppearance.Danger);
         }
     }
 
@@ -433,11 +661,6 @@ public partial class MainWindow : FluentWindow
         PendingBar.Visibility = Visibility.Visible;
     }
 
-    private void AdvancedField_Changed(object sender, TextChangedEventArgs e)
-    {
-        if (!_loadingUi) PendingBar.Visibility = Visibility.Visible;
-    }
-
     private void AdvancedNum_Changed(object sender, RoutedEventArgs args)
     {
         if (!_loadingUi) PendingBar.Visibility = Visibility.Visible;
@@ -455,10 +678,6 @@ public partial class MainWindow : FluentWindow
             "FarRssi" => (
                 "锁屏信号强度 (dBm)",
                 "当开启「离开自动锁屏」后，如果手表信号持续低于这个值，系统就判定你已走远并准备锁屏。\n• 调大（如 -72）：稍微离开座位几步就锁屏；\n• 调小（如 -86）：走得更远才锁屏，防止座位上转身误锁。\n推荐值：-80 dBm。"
-            ),
-            "BtAddr" => (
-                "手表蓝牙地址",
-                "已与本机蓝牙配对的手表经典蓝牙 MAC 地址（格式如 AA:BB:CC:DD:EE:FF），用于解锁时直连手表密钥库。\n\n更换手表后修改此地址，再前往「账户与系统」点一次「重新配对手表」即可。"
             ),
             "AutoLockIdle" => (
                 "键鼠空闲防误锁（秒）",
@@ -538,29 +757,56 @@ public partial class MainWindow : FluentWindow
 
     private async void BtnUnwrapTest_Click(object sender, RoutedEventArgs e)
     {
-        string addr = _cfg.WatchBtAddr.Trim();
-        if (!WatchKeyBackend.IsValidBtAddr(addr))
+        var dev = GetSelectedDevice();
+        string[] args;
+        if (dev != null && !string.IsNullOrWhiteSpace(dev.DeviceId) && dev.DeviceId != "legacy000001")
         {
-            Notify("蓝牙地址无效", "请先在「距离与高级设置」中填写正确的手表蓝牙 MAC 地址。", ControlAppearance.Danger);
-            return;
+            args = new[] { "unwrap-test", "--device-id", dev.DeviceId };
         }
-        Notify("正在测试", "正在连接手表验证解锁能力...");
-        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(new[] { "unwrap-test", "--addr", addr }));
-        if (rc == 0) Notify("测试通过", "手表连接与解锁验证一切正常！");
+        else
+        {
+            string addr = _cfg.WatchBtAddr.Trim();
+            if (!WatchKeyBackend.IsValidBtAddr(addr))
+            {
+                Notify("蓝牙地址无效", "请先在「设备与配对」中添加或选择手表设备。", ControlAppearance.Danger);
+                return;
+            }
+            args = new[] { "unwrap-test", "--addr", addr };
+        }
+
+        Notify("正在测试", $"正在连接{(dev?.Name ?? "手表")}验证解锁能力...");
+        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
+        if (rc == 0) Notify("测试通过", "设备连接与解锁验证一切正常！");
         else Notify("测试未通过", "请确认手表已佩戴、已解锁并靠近电脑。", ControlAppearance.Danger);
     }
 
     private async void BtnEnroll_Click(object sender, RoutedEventArgs e)
     {
-        string addr = _cfg.WatchBtAddr.Trim();
-        if (!WatchKeyBackend.IsValidBtAddr(addr))
+        var dev = GetSelectedDevice();
+        string[] args;
+        if (dev != null && !string.IsNullOrWhiteSpace(dev.DeviceId) && dev.DeviceId != "legacy000001")
         {
-            Notify("蓝牙地址无效", "请先在「距离与高级设置」中填写正确的手表蓝牙 MAC 地址。", ControlAppearance.Danger);
-            return;
+            args = new[] { "enroll", "--device-id", dev.DeviceId };
         }
+        else
+        {
+            string addr = _cfg.WatchBtAddr.Trim();
+            if (!WatchKeyBackend.IsValidBtAddr(addr))
+            {
+                Notify("蓝牙地址无效", "请先在「设备与配对」中添加手表设备。", ControlAppearance.Danger);
+                return;
+            }
+            args = new[] { "enroll", "--addr", addr };
+        }
+
         Notify("正在配对", "请保持手表佩戴并靠近电脑...");
-        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(new[] { "enroll", "--addr", addr }));
-        if (rc == 0) Notify("配对成功", "已重新同步手表安全密钥。");
+        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
+        if (rc == 0)
+        {
+            LoadConfigToUi();
+            WatchKeyBackend.NotifyServiceConfigReload();
+            Notify("配对成功", "已重新同步设备安全密钥。");
+        }
         else Notify("配对失败", "请确认手表蓝牙已连接且已解锁。", ControlAppearance.Danger);
         RefreshLiveState();
     }

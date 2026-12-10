@@ -6,6 +6,7 @@ namespace WatchKeyManager;
 public partial class App : System.Windows.Application
 {
     private Mutex? _singleInstanceMutex;
+    private bool _ownsMutex;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -20,30 +21,25 @@ public partial class App : System.Windows.Application
             args.Handled = true;
         };
 
-        _singleInstanceMutex = new Mutex(true, @"Global\WatchKeyManager_SingleInstance_v1", out bool createdNew);
-        if (!createdNew)
+        _singleInstanceMutex = new Mutex(true, @"Global\WatchKeyManager_SingleInstance_v1", out _ownsMutex);
+        if (!_ownsMutex)
         {
-            System.Windows.MessageBox.Show(
-                "WatchKey 控制面板已在运行中，请检查右下角系统托盘图标。",
-                "WatchKey",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
             Shutdown();
             return;
         }
 
-        bool startMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-        var win = new MainWindow(startMinimized);
+        var win = new MainWindow(false);
         MainWindow = win;
-        if (!startMinimized)
-        {
-            win.Show();
-        }
+        win.Show();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _singleInstanceMutex?.ReleaseMutex();
+        if (_ownsMutex)
+        {
+            try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+            _ownsMutex = false;
+        }
         _singleInstanceMutex?.Dispose();
         base.OnExit(e);
     }
