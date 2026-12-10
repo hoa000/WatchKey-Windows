@@ -104,6 +104,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::wstring username;
     std::wstring domain;
     std::wstring userSid;
+    bool hasExplicitIdPub = false;
     bool hasExplicitVaultPub = false;
     int64_t maxRttMs = 2000;
 
@@ -119,7 +120,7 @@ int wmain(int argc, wchar_t* argv[]) {
         else if (a == L"--to-device") toDeviceW = nextArg();
         else if (a == L"--name") deviceNameW = nextArg();
         else if (a == L"--type") deviceTypeW = nextArg();
-        else if (a == L"--id-pub") idPubPath = nextArg();
+        else if (a == L"--id-pub") { idPubPath = nextArg(); hasExplicitIdPub = true; }
         else if (a == L"--vault-pub" || a == L"--out-vault-pub") { vaultPubPath = nextArg(); hasExplicitVaultPub = true; }
         else if (a == L"--vault") vaultPath = nextArg();
         else if (a == L"--username") username = nextArg();
@@ -132,10 +133,14 @@ int wmain(int argc, wchar_t* argv[]) {
         if (cmd == L"enroll") {
             auto reg = watchkey::registry::LoadOrMigrateRegistry();
             std::string devIdArg = watchkey::crypto::WideToUtf8(deviceIdW.c_str());
+            watchkey::registry::DeviceEntry previousEntry;
+            bool hadPreviousEntry = false;
             if (!devIdArg.empty()) {
                 if (const auto* existing = reg.FindById(devIdArg)) {
+                    previousEntry = *existing;
+                    hadPreviousEntry = true;
                     if (btAddrStr.empty()) btAddrStr = watchkey::crypto::Utf8ToWide(existing->address);
-                    if (idPubPath == WATCHKEY_ID_PUB_PATH && !existing->idPubFile.empty()) {
+                    if (!hasExplicitIdPub && !existing->idPubFile.empty()) {
                         idPubPath = watchkey::registry::ResolveDataFilePath(existing->idPubFile);
                     }
                     if (deviceNameW.empty()) deviceNameW = watchkey::crypto::Utf8ToWide(existing->name);
@@ -146,13 +151,26 @@ int wmain(int argc, wchar_t* argv[]) {
                 throw std::runtime_error("--addr (or enrolled --device-id) is required");
             }
 
-            auto idPub = watchkey::crypto::ReadFileBytes(idPubPath);
+            uint64_t btAddr = watchkey::vault::ParseBtAddr(btAddrStr);
+            watchkey::rfcomm::RfcommClient client(btAddr);
+
+            std::vector<uint8_t> idPub;
+            if (!hasExplicitIdPub) {
+                try {
+                    idPub = watchkey::vault::FetchDeviceIdentityPubKey(client, maxRttMs);
+                    std::printf("[INFO] Fetched live device identity pubkey over RFCOMM (%zu bytes)\n", idPub.size());
+                } catch (const std::exception& ex) {
+                    std::printf("[WARN] Live IDENTITYPUB fetch failed (%s), falling back to local file\n", ex.what());
+                    idPub = watchkey::crypto::ReadFileBytes(idPubPath);
+                }
+            } else {
+                idPub = watchkey::crypto::ReadFileBytes(idPubPath);
+            }
+
             std::string fp = watchkey::crypto::CalculateFingerprint(idPub);
             std::string devId = watchkey::crypto::DeviceIdFromFingerprint(fp);
             std::printf("[INFO] Identity fingerprint: %s (device_id=%s)\n", fp.c_str(), devId.c_str());
 
-            uint64_t btAddr = watchkey::vault::ParseBtAddr(btAddrStr);
-            watchkey::rfcomm::RfcommClient client(btAddr);
             int64_t rttMs = 0;
             auto vaultPub = watchkey::vault::EnrollVaultPubKey(client, idPub, maxRttMs, rttMs);
 
@@ -161,13 +179,20 @@ int wmain(int argc, wchar_t* argv[]) {
             std::string relVaultPub = "devices/" + devId + "/vault_pub.der";
             watchkey::crypto::WriteFileBytes(watchkey::registry::ResolveDataFilePath(relIdPub), idPub.data(), idPub.size());
             watchkey::crypto::WriteFileBytes(watchkey::registry::ResolveDataFilePath(relVaultPub), vaultPub.data(), vaultPub.size());
-            if (hasExplicitVaultPub || devIdArg.empty()) {
+            if (!hasExplicitIdPub || devIdArg.empty() || reg.devices.size() <= 1) {
+                watchkey::crypto::WriteFileBytes(WATCHKEY_ID_PUB_PATH, idPub.data(), idPub.size());
+            }
+            if (hasExplicitVaultPub || devIdArg.empty() || reg.devices.size() <= 1) {
                 watchkey::crypto::WriteFileBytes(vaultPubPath, vaultPub.data(), vaultPub.size());
             }
 
             watchkey::registry::DeviceEntry entry;
             if (const auto* old = reg.FindById(devId)) {
                 entry = *old;
+            } else if (hadPreviousEntry) {
+                entry = previousEntry;
+                entry.deviceId = devId;
+                reg.RemoveDevice(devIdArg);
             } else {
                 entry.deviceId = devId;
                 entry.deviceType = watchkey::crypto::WideToUtf8(deviceTypeW.c_str());

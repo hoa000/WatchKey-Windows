@@ -431,7 +431,11 @@ public partial class MainWindow : FluentWindow
         var btCombo = new System.Windows.Controls.ComboBox { Margin = new Thickness(0, 4, 0, 10) };
         var nameBox = new Wpf.Ui.Controls.TextBox { Text = "WatchKey 手表", Margin = new Thickness(0, 4, 0, 10) };
         var addrBox = new Wpf.Ui.Controls.TextBox { PlaceholderText = "例如 AA:BB:CC:DD:EE:FF", Margin = new Thickness(0, 4, 0, 10) };
-        var idPubBox = new Wpf.Ui.Controls.TextBox { Text = WatchKeyBackend.IdPubPath, Margin = new Thickness(0, 4, 0, 4) };
+        var idPubBox = new Wpf.Ui.Controls.TextBox
+        {
+            PlaceholderText = "留空则自动通过蓝牙从手表同步（推荐）",
+            Margin = new Thickness(0, 4, 0, 4)
+        };
 
         if (pairedBt.Count > 0)
         {
@@ -488,16 +492,22 @@ public partial class MainWindow : FluentWindow
         string name = nameBox.Text.Trim();
         string addr = addrBox.Text.Trim();
         string idPub = idPubBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(name) || !WatchKeyBackend.IsValidBtAddr(addr) || !File.Exists(idPub))
+        if (string.IsNullOrWhiteSpace(name) || !WatchKeyBackend.IsValidBtAddr(addr) ||
+            (!string.IsNullOrWhiteSpace(idPub) && !File.Exists(idPub)))
         {
-            Notify("参数无效", "请检查设备名称、蓝牙 MAC 地址及公钥文件是否存在。", ControlAppearance.Danger);
+            Notify("参数无效", "请检查设备名称、蓝牙 MAC 地址；若填写了公钥路径请确认文件存在。", ControlAppearance.Danger);
             return;
         }
 
         string existingDevId = _reg.Devices.FirstOrDefault()?.DeviceId ?? "";
         Notify("正在配对新设备", "请保持新设备佩戴、解锁并靠近电脑...");
-        var (rc, _, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(
-            new[] { "enroll", "--addr", addr, "--name", name, "--type", "watch", "--id-pub", idPub }));
+        var enrollArgs = new List<string> { "enroll", "--addr", addr, "--name", name, "--type", "watch" };
+        if (!string.IsNullOrWhiteSpace(idPub))
+        {
+            enrollArgs.Add("--id-pub");
+            enrollArgs.Add(idPub);
+        }
+        var (rc, _, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(enrollArgs.ToArray()));
         if (rc != 0)
         {
             Notify("配对失败", string.IsNullOrWhiteSpace(stderr) ? "请确认设备已蓝牙连接且处于广播状态。" : stderr, ControlAppearance.Danger);
@@ -775,9 +785,57 @@ public partial class MainWindow : FluentWindow
         }
 
         Notify("正在测试", $"正在连接{(dev?.Name ?? "手表")}验证解锁能力...");
-        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
-        if (rc == 0) Notify("测试通过", "设备连接与解锁验证一切正常！");
-        else Notify("测试未通过", "请确认手表已佩戴、已解锁并靠近电脑。", ControlAppearance.Danger);
+        var (rc, stdout, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
+        if (rc == 0)
+        {
+            Notify("测试通过", "设备连接与解锁验证一切正常！");
+            return;
+        }
+
+        string rawErr = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : stdout.Trim();
+        string friendlyReason = DiagnoseTestUnwrapFailure(rawErr);
+        string body = string.IsNullOrWhiteSpace(rawErr)
+            ? friendlyReason
+            : $"{friendlyReason}\n\n底层详情：{rawErr}";
+
+        var failDialog = new ContentDialog
+        {
+            Title = "测试解锁未通过",
+            Content = new System.Windows.Controls.TextBlock
+            {
+                Text = body,
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 380
+            },
+            CloseButtonText = "知道了"
+        };
+        await _dialogService.ShowAsync(failDialog, CancellationToken.None);
+    }
+
+    private static string DiagnoseTestUnwrapFailure(string rawErr)
+    {
+        string lower = (rawErr ?? "").ToLowerInvariant();
+        if (lower.Contains("no matching device slot") || lower.Contains("vault") && (lower.Contains("open") || lower.Contains("not found") || lower.Contains("cannot find")))
+        {
+            return "当前设备尚未用最新密钥保存登录密码（或保险库文件不存在）。\n\n建议：请先在「设备与配对」中点击「保存密码」重新加密保存，然后再点「测试解锁」。";
+        }
+        if (lower.Contains("signature verification failed") || lower.Contains("identity"))
+        {
+            return "设备身份密钥不匹配（通常发生在重新安装手表应用或更换签名后）。\n\n建议：请先点击「重新配对」同步最新公钥，再点击「保存密码」。";
+        }
+        if (lower.Contains("off-body") || lower.Contains("locked") || lower.Contains("denied") || lower.Contains("status=1"))
+        {
+            return "手表拒绝了解包请求。\n\n可能原因：\n• 手表当前未佩戴（离腕）或处于锁屏状态；\n• 开启了「解锁确认」但未在手表通知上点击「同意」；\n• 手表未绑定当前电脑公钥（可点「重新配对」修复）。";
+        }
+        if (lower.Contains("rtt exceeded") || lower.Contains("timeout"))
+        {
+            return "手表响应超时。\n\n可能原因：蓝牙信号较弱，或开启了「解锁确认」后超过 12 秒未点击同意。请将手表靠近电脑后重试。";
+        }
+        if (lower.Contains("winrt error") || lower.Contains("rfcomm") || lower.Contains("socket") || lower.Contains("truncated") || lower.Contains("connect"))
+        {
+            return "蓝牙连接暂时繁忙或被中断。\n\n可能原因：\n• 后台服务正在与手表保持预建联，测试进程短暂撞车；\n• 手表刚结束上一次连接尚未释放通道，或未开启 WatchKey 广播。\n\n建议：等待 2–3 秒后再点一次「测试解锁」，并确认手表端已开启广播。";
+        }
+        return "未能完成解锁验证。\n\n请排查以下常见原因：\n• 刚重新配对或重装手表应用后，需先点「保存密码」；\n• 后台预建联可能短暂占用蓝牙通道，请隔 2–3 秒再试；\n• 确认手表已佩戴、未锁屏、已开启 WatchKey 广播且靠近电脑。";
     }
 
     private async void BtnEnroll_Click(object sender, RoutedEventArgs e)
@@ -800,14 +858,14 @@ public partial class MainWindow : FluentWindow
         }
 
         Notify("正在配对", "请保持手表佩戴并靠近电脑...");
-        var (rc, _, _) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
+        var (rc, _, stderr) = await Task.Run(() => WatchKeyBackend.RunVaultCli(args));
         if (rc == 0)
         {
             LoadConfigToUi();
             WatchKeyBackend.NotifyServiceConfigReload();
             Notify("配对成功", "已重新同步设备安全密钥。");
         }
-        else Notify("配对失败", "请确认手表蓝牙已连接且已解锁。", ControlAppearance.Danger);
+        else Notify("配对失败", string.IsNullOrWhiteSpace(stderr) ? "请确认手表蓝牙已连接且已解锁。" : stderr, ControlAppearance.Danger);
         RefreshLiveState();
     }
 

@@ -100,9 +100,10 @@ constexpr GUID kWatchKeyRfcommServiceGuid{
     0x7d2a0021, 0x8f3b, 0x4c91, {0xa2, 0xd0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}
 };
 
-constexpr uint8_t kWatchKeyOpAuth     = 0x00;
-constexpr uint8_t kWatchKeyOpUnwrap   = 0x01;
-constexpr uint8_t kWatchKeyOpVaultPub = 0x02;
+constexpr uint8_t kWatchKeyOpAuth        = 0x00;
+constexpr uint8_t kWatchKeyOpUnwrap      = 0x01;
+constexpr uint8_t kWatchKeyOpVaultPub    = 0x02;
+constexpr uint8_t kWatchKeyOpIdentityPub = 0x03;
 
 constexpr uint8_t kWatchKeyUnwrapFlagUserConfirmed      = 0x01;
 constexpr uint8_t kWatchKeyUnwrapFlagBiometricConfirmed = 0x02;

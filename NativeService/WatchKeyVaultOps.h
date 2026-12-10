@@ -72,6 +72,23 @@ struct DeviceKeyMaterial {
     std::vector<uint8_t> vaultPubDer;
 };
 
+inline std::vector<uint8_t> FetchDeviceIdentityPubKey(
+    watchkey::transport::ITransport& transport,
+    int64_t maxRttMs)
+{
+    std::vector<uint8_t> emptyPayload;
+    auto ex = transport.Exchange(kWatchKeyOpIdentityPub, emptyPayload, maxRttMs);
+    if (!ex.ok) {
+        throw std::runtime_error("IDENTITYPUB exchange failed: " + ex.error);
+    }
+    if (ex.data.size() < 64 || ex.data.size() > 160) {
+        throw std::runtime_error("Invalid IDENTITYPUB DER length");
+    }
+    // Validate SPKI DER structure via CNG import (throws if malformed)
+    (void)watchkey::crypto::CalculateFingerprint(ex.data);
+    return ex.data;
+}
+
 inline std::vector<uint8_t> EnrollVaultPubKey(
     watchkey::transport::ITransport& transport,
     const std::vector<uint8_t>& identityPubDer,

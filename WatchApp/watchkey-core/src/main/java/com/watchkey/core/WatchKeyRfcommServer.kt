@@ -228,6 +228,12 @@ class WatchKeyRfcommServer(
                         Log.i(TAG, "RFCOMM VAULTPUB 响应已返回：len=${resp.size}")
                     }
 
+                    0x03 -> {
+                        val idPub = WatchKeyKeyManager.getPublicKeyEncoded()
+                        sendResponse(output, 0x00, idPub)
+                        Log.i(TAG, "RFCOMM IDENTITYPUB 响应已返回：len=${idPub.size}")
+                    }
+
                     else -> sendResponse(output, 0x02, ByteArray(0))
                 }
             }

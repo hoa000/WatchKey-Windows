@@ -134,7 +134,7 @@ class WearMainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
         val swLabel = TextView(this).apply {
-            text = "确认弹窗"
+            text = "解锁确认"
             textSize = 12f
             setTextColor(Color.parseColor("#CCCCCC"))
             setPadding(0, 0, 8.dp(), 0)
