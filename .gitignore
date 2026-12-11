@@ -1,5 +1,6 @@
 .cache/
 .dotnet/
+.idea/
 .venv/
 __pycache__/
 *.pyc
