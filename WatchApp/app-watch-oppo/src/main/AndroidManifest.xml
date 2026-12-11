@@ -35,6 +35,7 @@
 
     <!-- Android 13 及以上用于显示普通通知；用户拒绝时仍允许启动前台服务。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <application
         android:allowBackup="false"

@@ -42,7 +42,7 @@ class WearConfirmReceiver : BroadcastReceiver() {
 object WearConfirmCoordinator {
     const val CONFIRM_TIMEOUT_MS = 12_000L
 
-    private const val CONFIRM_CHANNEL_ID = "watchkey_wear_unlock_confirm_v1"
+    private const val CONFIRM_CHANNEL_ID = "watchkey_wear_unlock_confirm_v2"
     private const val CONFIRM_NOTIFICATION_ID = 7003
 
     const val ACTION_APPROVE = "com.watchkey.wear.action.CONFIRM_UNLOCK_APPROVE"
@@ -177,11 +177,17 @@ object WearConfirmCoordinator {
         val approveAction = Notification.Action.Builder(null, "同意", approvePi).build()
         val denyAction = Notification.Action.Builder(null, "拒绝", denyPi).build()
 
+        val oppoExtras = Bundle().apply {
+            putString("key_extra_platform", "android")
+        }
+
         builder
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("解锁电脑？")
             .setContentText("Windows 正在请求解锁，请确认")
             .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVibrate(longArrayOf(0L, 120L))
+            .addExtras(oppoExtras)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)

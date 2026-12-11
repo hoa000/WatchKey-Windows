@@ -52,7 +52,7 @@ object WatchKeyConfirmCoordinator {
     private const val TAG = "WatchKeyConfirm"
     const val CONFIRM_TIMEOUT_MS = 12_000L
 
-    private const val CONFIRM_CHANNEL_ID = "watchkey_unlock_confirm_v1"
+    private const val CONFIRM_CHANNEL_ID = "watchkey_unlock_confirm_v2"
     private const val CONFIRM_NOTIFICATION_ID = 7002
 
     const val ACTION_APPROVE = "com.watchkey.app.action.CONFIRM_UNLOCK_APPROVE"
@@ -163,28 +163,14 @@ object WatchKeyConfirmCoordinator {
             action = ACTION_APPROVE
             putExtra(EXTRA_REQUEST_ID, reqId)
         }
-        val denyIntent = Intent(context, WatchKeyConfirmReceiver::class.java).apply {
-            action = ACTION_DENY
-            putExtra(EXTRA_REQUEST_ID, reqId)
-        }
         val dismissIntent = Intent(context, WatchKeyConfirmReceiver::class.java).apply {
             action = ACTION_DISMISS
-            putExtra(EXTRA_REQUEST_ID, reqId)
-        }
-        val fallbackActivityIntent = Intent(context, WatchKeyConfirmActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
             putExtra(EXTRA_REQUEST_ID, reqId)
         }
 
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val approvePi = PendingIntent.getBroadcast(context, 7101, approveIntent, piFlags)
-        val denyPi = PendingIntent.getBroadcast(context, 7102, denyIntent, piFlags)
         val dismissPi = PendingIntent.getBroadcast(context, 7103, dismissIntent, piFlags)
-        val contentPi = PendingIntent.getActivity(context, 7104, fallbackActivityIntent, piFlags)
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(context, CONFIRM_CHANNEL_ID)
@@ -194,20 +180,24 @@ object WatchKeyConfirmCoordinator {
         }
 
         val approveAction = Notification.Action.Builder(null, "同意", approvePi).build()
-        val denyAction = Notification.Action.Builder(null, "拒绝", denyPi).build()
+
+        val oppoExtras = Bundle().apply {
+            // OPPO SystemUI 会丢弃不在 RUS 白名单内应用的普通通知，需携带此标记
+            putString("key_extra_platform", "android")
+        }
 
         builder
             .setSmallIcon(R.drawable.ic_indicator_watchkey)
             .setContentTitle("解锁电脑？")
-            .setContentText("Windows 正在请求解锁，请确认")
+            .setContentText("Windows 正在请求解锁")
             .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVibrate(longArrayOf(0L, 120L))
+            .addExtras(oppoExtras)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
-            .setContentIntent(contentPi)
             .setDeleteIntent(dismissPi)
             .addAction(approveAction)
-            .addAction(denyAction)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setTimeoutAfter(CONFIRM_TIMEOUT_MS)
