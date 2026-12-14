@@ -53,6 +53,7 @@ public sealed class WatchKeyLiveStatus
     [JsonPropertyName("pid")] public int Pid { get; set; }
     [JsonPropertyName("session_id")] public uint SessionId { get; set; }
     [JsonPropertyName("session_locked")] public bool SessionLocked { get; set; }
+    [JsonPropertyName("emergency_disabled")] public bool EmergencyDisabled { get; set; }
     [JsonPropertyName("ble_status")] public int BleStatus { get; set; } = -1;
     [JsonPropertyName("raw_rssi")] public int RawRssi { get; set; } = -127;
     [JsonPropertyName("smoothed_rssi")] public int SmoothedRssi { get; set; } = -127;
@@ -120,6 +121,8 @@ public static class WatchKeyBackend
     public const string VaultPubPath = @"C:\ProgramData\WatchKey\watchkey_vault_pubkey.der";
     public const string ServiceLogPath = @"C:\ProgramData\WatchKey\watchkey-service.log";
     public const string CpLogPath = @"C:\ProgramData\WatchKey\watchkey-cp.log";
+    public const string EmergencyFlagPath = @"C:\ProgramData\WatchKey\emergency-disabled.flag";
+    public const string CpCrashGuardPath = @"C:\ProgramData\WatchKey\cp-crash-guard.dat";
     public const string ProviderClsid = "{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}";
 
     private static readonly Regex BtAddrRegex = new(@"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$|^[0-9A-Fa-f]{12}$", RegexOptions.Compiled);
@@ -673,6 +676,45 @@ public static class WatchKeyBackend
     {
         try { Registry.LocalMachine.DeleteSubKeyTree($@"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{ProviderClsid}", false); } catch { }
         try { Registry.LocalMachine.DeleteSubKeyTree($@"SOFTWARE\Classes\CLSID\{ProviderClsid}", false); } catch { }
+    }
+
+    public static bool IsEmergencyDisabled()
+    {
+        try { return File.Exists(EmergencyFlagPath); } catch { return false; }
+    }
+
+    public static bool IsCrashGuardTripped()
+    {
+        try
+        {
+            if (!File.Exists(CpCrashGuardPath)) return false;
+            byte[] bytes = File.ReadAllBytes(CpCrashGuardPath);
+            if (bytes.Length < 8) return false;
+            uint magic = BitConverter.ToUInt32(bytes, 0);
+            uint pendingCount = BitConverter.ToUInt32(bytes, 4);
+            return magic == 0x574B4347u && pendingCount >= 2u;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void RecoverFromEmergencyDisable()
+    {
+        try { if (File.Exists(EmergencyFlagPath)) File.Delete(EmergencyFlagPath); } catch { }
+        try { if (File.Exists(CpCrashGuardPath)) File.Delete(CpCrashGuardPath); } catch { }
+        RegisterCredentialProvider();
+        var (exists, status) = GetServiceState();
+        bool running = string.Equals(status, "Running", StringComparison.OrdinalIgnoreCase);
+        if (exists && !running)
+        {
+            ControlService("start");
+        }
+        else if (running)
+        {
+            NotifyServiceConfigReload();
+        }
     }
 
     public static bool IsAutoStartEnabled()

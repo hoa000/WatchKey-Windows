@@ -81,6 +81,144 @@ namespace
         fclose(fp);
     }
 
+    constexpr uint32_t kCrashGuardMagic = 0x574B4347u; // "WKCG"
+    constexpr uint32_t kCrashGuardTripThreshold = 2u;
+
+    struct CpCrashGuardState
+    {
+        uint32_t magic;
+        uint32_t pendingCount;
+        uint64_t lastTickMs;
+    };
+
+    bool IsSafeModeBoot()
+    {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                L"SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Option",
+                0,
+                KEY_QUERY_VALUE,
+                &hKey) != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        DWORD optionVal = 0;
+        DWORD cb = sizeof(optionVal);
+        DWORD type = 0;
+        bool safe = (RegQueryValueExW(hKey, L"OptionValue", nullptr, &type, reinterpret_cast<LPBYTE>(&optionVal), &cb) == ERROR_SUCCESS)
+            && (type == REG_DWORD)
+            && (optionVal != 0);
+        RegCloseKey(hKey);
+        return safe;
+    }
+
+    bool IsEmergencyDisabled()
+    {
+        DWORD attrs = GetFileAttributesW(WATCHKEY_EMERGENCY_FLAG_PATH);
+        return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    }
+
+    bool ReadCrashGuardState(CpCrashGuardState& state)
+    {
+        state = {};
+        HANDLE h = CreateFileW(
+            WATCHKEY_CP_CRASH_GUARD_PATH,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+        DWORD readBytes = 0;
+        BOOL ok = ReadFile(h, &state, sizeof(state), &readBytes, nullptr);
+        CloseHandle(h);
+        return ok && readBytes == sizeof(state) && state.magic == kCrashGuardMagic;
+    }
+
+    void WriteCrashGuardState(uint32_t pendingCount)
+    {
+        EnsureSecureWatchKeyDir();
+        CpCrashGuardState state = {};
+        state.magic = kCrashGuardMagic;
+        state.pendingCount = pendingCount;
+        state.lastTickMs = GetTickCount64();
+
+        HANDLE h = CreateFileW(
+            WATCHKEY_CP_CRASH_GUARD_PATH,
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            return;
+        }
+        DWORD written = 0;
+        WriteFile(h, &state, sizeof(state), &written, nullptr);
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+
+    bool IsCrashGuardTripped()
+    {
+        CpCrashGuardState state = {};
+        return ReadCrashGuardState(state) && state.pendingCount >= kCrashGuardTripThreshold;
+    }
+
+    bool ShouldBypassProvider(const wchar_t** outReason = nullptr)
+    {
+        if (IsSafeModeBoot())
+        {
+            if (outReason != nullptr) *outReason = L"safe_mode";
+            return true;
+        }
+        if (IsEmergencyDisabled())
+        {
+            if (outReason != nullptr) *outReason = L"emergency_disabled";
+            return true;
+        }
+        if (IsCrashGuardTripped())
+        {
+            if (outReason != nullptr) *outReason = L"crash_guard_tripped";
+            return true;
+        }
+        return false;
+    }
+
+    class ScopedCrashGuard
+    {
+    public:
+        ScopedCrashGuard() : m_active(false)
+        {
+            CpCrashGuardState state = {};
+            uint32_t nextPending = 1u;
+            if (ReadCrashGuardState(state))
+            {
+                nextPending = state.pendingCount + 1u;
+            }
+            WriteCrashGuardState(nextPending);
+            m_active = true;
+        }
+
+        ~ScopedCrashGuard()
+        {
+            if (m_active)
+            {
+                WriteCrashGuardState(0u);
+            }
+        }
+
+    private:
+        bool m_active;
+    };
+
     enum FieldId : DWORD
     {
         FID_TILE_IMAGE = 0,
@@ -627,6 +765,13 @@ namespace
             CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
             DWORD dwFlags) override
         {
+            const wchar_t* bypassReason = nullptr;
+            if (ShouldBypassProvider(&bypassReason))
+            {
+                CpDiagLog(L"SetUsageScenario bypassed (%ls)", bypassReason);
+                return E_NOTIMPL;
+            }
+            ScopedCrashGuard crashGuard;
             CpDiagLog(L"SetUsageScenario cpus=%d flags=0x%lx", static_cast<int>(cpus), dwFlags);
             // Windows 11 lock screen (Win+L) invokes CPUS_LOGON (1) or CPUS_UNLOCK_WORKSTATION (2).
             if (cpus == CPUS_LOGON || cpus == CPUS_UNLOCK_WORKSTATION)
@@ -719,6 +864,14 @@ namespace
             *pdwCount = 0;
             *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
             *pbAutoLogonWithDefault = FALSE;
+
+            const wchar_t* bypassReason = nullptr;
+            if (ShouldBypassProvider(&bypassReason))
+            {
+                CpDiagLog(L"GetCredentialCount bypassed (%ls) -> 0", bypassReason);
+                return S_OK;
+            }
+            ScopedCrashGuard crashGuard;
 
             WatchKeyCpResponse resp = {};
             if (!QueryAuthPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) ||
@@ -845,6 +998,12 @@ namespace
 
                 if (WaitForSingleObject(self->m_watchStopEvent, 0) != WAIT_TIMEOUT)
                 {
+                    break;
+                }
+
+                if (ShouldBypassProvider())
+                {
+                    CpDiagLog(L"GrantWatcher stopping due to failsafe bypass");
                     break;
                 }
 
@@ -1043,6 +1202,13 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv)
     *ppv = nullptr;
     if (!IsEqualCLSID(rclsid, CLSID_WatchKeyZeroProvider))
     {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+
+    const wchar_t* bypassReason = nullptr;
+    if (ShouldBypassProvider(&bypassReason))
+    {
+        CpDiagLog(L"DllGetClassObject bypassed (%ls)", bypassReason);
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 

@@ -1,6 +1,6 @@
 ; WatchKey for Windows - Standard Inno Setup Installer Script
 #define MyAppName "WatchKey"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "WatchKey"
 #define MyAppExeName "WatchKeyManager.exe"
 

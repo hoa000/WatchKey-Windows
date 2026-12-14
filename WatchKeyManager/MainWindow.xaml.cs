@@ -253,10 +253,48 @@ public partial class MainWindow : FluentWindow
 
             if (IsVisible)
             {
-                LblSvcBadge.Text = running ? "运行正常" : (exists ? "已暂停" : "未安装");
-                BadgeSvc.Background = new SolidColorBrush(running ? Color.FromRgb(230, 244, 234) : Color.FromRgb(253, 236, 234));
-                LblSvcBadge.Foreground = new SolidColorBrush(running ? Color.FromRgb(19, 115, 51) : Color.FromRgb(197, 34, 31));
-                SideStatusLine.Text = running ? "运行正常" : "已暂停";
+                bool emergencyDisabled = WatchKeyBackend.IsEmergencyDisabled() || (live?.EmergencyDisabled == true);
+                bool crashTripped = WatchKeyBackend.IsCrashGuardTripped();
+                bool cpRegistered = WatchKeyBackend.IsCredentialProviderRegistered();
+                if (TglCpReg != null) TglCpReg.IsChecked = cpRegistered;
+
+                if (CardEmergencyBanner != null)
+                {
+                    if (emergencyDisabled || crashTripped)
+                    {
+                        CardEmergencyBanner.Visibility = Visibility.Visible;
+                        LblEmergencyTitle.Text = emergencyDisabled ? "WatchKey 已处于紧急禁用状态" : "锁屏组件已触发崩溃熔断保护";
+                        LblEmergencyDesc.Text = emergencyDisabled
+                            ? "已由手表触发紧急解除：锁屏组件已移除、自动锁屏已暂停，保险库与配对密钥仍安全保留。点击右侧按钮可一键恢复使用。"
+                            : "检测到锁屏组件连续异常退出，WatchKey 已自动跳过以保障原生密码/PIN 登录不受影响。点击右侧按钮可重置熔断并恢复。";
+                    }
+                    else
+                    {
+                        CardEmergencyBanner.Visibility = Visibility.Collapsed;
+                    }
+                }
+
+                if (emergencyDisabled)
+                {
+                    LblSvcBadge.Text = "紧急禁用";
+                    BadgeSvc.Background = new SolidColorBrush(Color.FromRgb(255, 244, 229));
+                    LblSvcBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
+                    SideStatusLine.Text = "紧急禁用";
+                }
+                else if (crashTripped)
+                {
+                    LblSvcBadge.Text = "已熔断";
+                    BadgeSvc.Background = new SolidColorBrush(Color.FromRgb(255, 244, 229));
+                    LblSvcBadge.Foreground = new SolidColorBrush(Color.FromRgb(180, 83, 9));
+                    SideStatusLine.Text = "已熔断";
+                }
+                else
+                {
+                    LblSvcBadge.Text = running ? "运行正常" : (exists ? "已暂停" : "未安装");
+                    BadgeSvc.Background = new SolidColorBrush(running ? Color.FromRgb(230, 244, 234) : Color.FromRgb(253, 236, 234));
+                    LblSvcBadge.Foreground = new SolidColorBrush(running ? Color.FromRgb(19, 115, 51) : Color.FromRgb(197, 34, 31));
+                    SideStatusLine.Text = running ? "运行正常" : "已暂停";
+                }
                 BtnToggleSvc.Content = running ? "暂停服务" : "启动服务";
                 UpdateSignalBars(live?.SmoothedRssi ?? -127, watchSeen);
                 LblSecVaultState.Text = hasVault ? "已加密保存（仅本机与配对设备可解开）" : "尚未设置，点击右侧按钮保存电脑密码";
@@ -922,6 +960,20 @@ public partial class MainWindow : FluentWindow
         {
             Notify("操作失败", ex.Message, ControlAppearance.Danger);
             TglCpReg.IsChecked = WatchKeyBackend.IsCredentialProviderRegistered();
+        }
+    }
+
+    private void BtnEmergencyRecover_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            WatchKeyBackend.RecoverFromEmergencyDisable();
+            Notify("已恢复启用", "已清除禁用与熔断状态，并重新注册 Windows 锁屏解锁组件。");
+            RefreshLiveState();
+        }
+        catch (Exception ex)
+        {
+            Notify("恢复失败", ex.Message, ControlAppearance.Danger);
         }
     }
 

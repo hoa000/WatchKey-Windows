@@ -34,6 +34,8 @@ static const GUID CLSID_WatchKeyZeroProvider =
 #define WATCHKEY_SERVICE_LOG       L"C:\\ProgramData\\WatchKey\\watchkey-service.log"
 #define WATCHKEY_STATUS_PATH       L"C:\\ProgramData\\WatchKey\\status.json"
 #define WATCHKEY_USER_INPUT_PATH   L"C:\\ProgramData\\WatchKey\\user-input.json"
+#define WATCHKEY_EMERGENCY_FLAG_PATH L"C:\\ProgramData\\WatchKey\\emergency-disabled.flag"
+#define WATCHKEY_CP_CRASH_GUARD_PATH L"C:\\ProgramData\\WatchKey\\cp-crash-guard.dat"
 
 // Restrict ProgramData\WatchKey to SYSTEM + Administrators only
 #define WATCHKEY_DIR_SDDL        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -100,10 +102,11 @@ constexpr GUID kWatchKeyRfcommServiceGuid{
     0x7d2a0021, 0x8f3b, 0x4c91, {0xa2, 0xd0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}
 };
 
-constexpr uint8_t kWatchKeyOpAuth        = 0x00;
-constexpr uint8_t kWatchKeyOpUnwrap      = 0x01;
-constexpr uint8_t kWatchKeyOpVaultPub    = 0x02;
-constexpr uint8_t kWatchKeyOpIdentityPub = 0x03;
+constexpr uint8_t kWatchKeyOpAuth             = 0x00;
+constexpr uint8_t kWatchKeyOpUnwrap           = 0x01;
+constexpr uint8_t kWatchKeyOpVaultPub         = 0x02;
+constexpr uint8_t kWatchKeyOpIdentityPub      = 0x03;
+constexpr uint8_t kWatchKeyOpEmergencyDisable = 0x04;
 
 constexpr uint8_t kWatchKeyUnwrapFlagUserConfirmed      = 0x01;
 constexpr uint8_t kWatchKeyUnwrapFlagBiometricConfirmed = 0x02;
@@ -113,5 +116,6 @@ constexpr uint8_t kWatchKeyUnwrapFlagBiometricConfirmed = 0x02;
 constexpr uint16_t kWatchKeyBleCompanyId     = 0x7D2A;
 constexpr uint8_t  kWatchKeyBleMfgVersion    = 0x01;
 constexpr uint8_t  kWatchKeyBleFlagTypeMask  = 0x03; // 0=watch, 1=phone, 2=ios
-constexpr uint8_t  kWatchKeyBleFlagOnDemand  = 0x04;
-constexpr uint8_t  kWatchKeyBleFlagCharging  = 0x08;
+constexpr uint8_t  kWatchKeyBleFlagOnDemand         = 0x04;
+constexpr uint8_t  kWatchKeyBleFlagCharging         = 0x08;
+constexpr uint8_t  kWatchKeyBleFlagEmergencyDisable = 0x10;

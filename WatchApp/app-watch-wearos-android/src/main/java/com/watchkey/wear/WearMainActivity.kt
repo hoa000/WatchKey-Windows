@@ -1,6 +1,7 @@
 package com.watchkey.wear
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ class WearMainActivity : AppCompatActivity() {
     private lateinit var actionBtn: Button
     private var running = false
     private var receiverRegistered = false
+    private var pendingEmergencyAfterPerm = false
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -119,6 +121,7 @@ class WearMainActivity : AppCompatActivity() {
                 if (running) {
                     startService(Intent(this@WearMainActivity, WearWatchKeyService::class.java).setAction(WearWatchKeyService.ACTION_STOP))
                 } else {
+                    pendingEmergencyAfterPerm = false
                     requestPermsAndStart()
                 }
             }
@@ -127,8 +130,12 @@ class WearMainActivity : AppCompatActivity() {
             topMargin = 14.dp()
         })
 
-        // Fixed bottom safe-zone switch
+        // Fixed bottom safe-zone switch + emergency disarm link
         val prefs = getSharedPreferences(WatchKeyVaultKeyManager.PREFS_NAME, MODE_PRIVATE)
+        val bottomZone = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -147,11 +154,21 @@ class WearMainActivity : AppCompatActivity() {
         }
         bottomRow.addView(swLabel)
         bottomRow.addView(sw)
-        root.addView(bottomRow, FrameLayout.LayoutParams(
+
+        val emergencyBtn = TextView(this).apply {
+            text = "紧急解除 PC"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#FF7A6B"))
+            setPadding(12.dp(), 4.dp(), 12.dp(), 4.dp())
+            setOnClickListener { showEmergencyDisableDialog() }
+        }
+        bottomZone.addView(bottomRow)
+        bottomZone.addView(emergencyBtn)
+        root.addView(bottomZone, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        ).apply { bottomMargin = 22.dp() })
+        ).apply { bottomMargin = 10.dp() })
 
         setContentView(root)
     }
@@ -206,9 +223,38 @@ class WearMainActivity : AppCompatActivity() {
             requestPermissions(perms.toTypedArray(), 101)
             return
         }
+        val targetAction = if (pendingEmergencyAfterPerm) {
+            pendingEmergencyAfterPerm = false
+            WearWatchKeyService.ACTION_EMERGENCY_DISABLE
+        } else {
+            WearWatchKeyService.ACTION_START
+        }
         ContextCompat.startForegroundService(
             this,
-            Intent(this, WearWatchKeyService::class.java).setAction(WearWatchKeyService.ACTION_START)
+            Intent(this, WearWatchKeyService::class.java).setAction(targetAction)
         )
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 101) return
+        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            requestPermsAndStart()
+        } else {
+            pendingEmergencyAfterPerm = false
+            render("无权限", "请授予蓝牙权限", false, WearWatchKeyService.COLOR_RED)
+        }
+    }
+
+    private fun showEmergencyDisableDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("紧急解除 PC 锁屏组件？")
+            .setMessage("将向电脑发送签名指令，移除 Windows 锁屏组件并暂停自动锁屏。之后可在电脑 WatchKey 控制面板一键恢复。")
+            .setPositiveButton("确认解除") { _, _ ->
+                pendingEmergencyAfterPerm = true
+                requestPermsAndStart()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 }

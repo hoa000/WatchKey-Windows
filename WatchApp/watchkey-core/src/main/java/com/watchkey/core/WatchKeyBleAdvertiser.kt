@@ -26,6 +26,7 @@ class WatchKeyBleAdvertiser(
         bleAdvertiser: BluetoothLeAdvertiser,
         isCharging: Boolean = false,
         isOnDemand: Boolean = false,
+        isEmergencyDisable: Boolean = false,
         onSuccess: () -> Unit,
         onFailure: (Int) -> Unit
     ) {
@@ -40,6 +41,7 @@ class WatchKeyBleAdvertiser(
         var flags = deviceTypeBits and 0x03
         if (isOnDemand) flags = flags or FLAG_ON_DEMAND
         if (isCharging) flags = flags or FLAG_CHARGING
+        if (isEmergencyDisable) flags = flags or FLAG_EMERGENCY_DISABLE
 
         val shortId = WatchKeyKeyManager.getShortDeviceIdBytes()
         val mfgPayload = ByteArray(2 + shortId.size)
@@ -89,5 +91,6 @@ class WatchKeyBleAdvertiser(
         const val DEVICE_TYPE_PHONE = 0x01
         const val FLAG_ON_DEMAND = 0x04
         const val FLAG_CHARGING = 0x08
+        const val FLAG_EMERGENCY_DISABLE = 0x10
     }
 }

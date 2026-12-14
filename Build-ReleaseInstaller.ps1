@@ -44,7 +44,7 @@ $issPath = Join-Path $repoRoot "WatchKeySetup.iss"
 & $iscc $issPath
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
 
-$finalSetup = Join-Path $distDir "WatchKeySetup-v1.0.0-win-x64.exe"
+$finalSetup = Join-Path $distDir "WatchKeySetup-v1.2.0-win-x64.exe"
 Write-Output ""
 Write-Output "=========================================="
 Write-Output "BUILD SUCCESSFUL (Inno Setup Standard Wizard)!"

@@ -13,7 +13,10 @@ import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import com.heytap.wearable.support.widget.HeyDialog
 import com.heytap.wearable.support.widget.HeyMainTitleBar
 import com.heytap.wearable.support.widget.HeyShapeButton
 import com.heytap.wearable.support.widget.HeySwitch
@@ -28,9 +31,12 @@ class MainActivity : Activity() {
     private lateinit var subStatusText: TextView
     private lateinit var startButton: HeyShapeButton
     private lateinit var confirmPopupSwitch: HeySwitch
+    private lateinit var emergencyDisableButton: HeyShapeButton
 
+    private var emergencyDialog: HeyDialog? = null
     private var receiverRegistered = false
     private var isBroadcastRunning = false
+    private var pendingEmergencyAfterPerm = false
 
     private val statusReceiver = object : BroadcastReceiver() {
 
@@ -69,6 +75,15 @@ class MainActivity : Activity() {
         subStatusText = findViewById(R.id.tv_sub_status)
         startButton = findViewById(R.id.btn_start)
         confirmPopupSwitch = findViewById(R.id.switch_confirm_popup)
+        emergencyDisableButton = findViewById(R.id.btn_emergency_disable)
+
+        // 支持旋转表冠滚动主页面
+        findViewById<ScrollView>(R.id.main_scroll).requestFocus()
+
+        // 整行卡片点击也可切换解锁确认开关
+        findViewById<View>(R.id.row_confirm_popup).setOnClickListener {
+            confirmPopupSwitch.isChecked = !confirmPopupSwitch.isChecked
+        }
 
         val prefs = getSharedPreferences(WatchKeyService.PREFS_NAME, MODE_PRIVATE)
         confirmPopupSwitch.isChecked = prefs.getBoolean(
@@ -89,8 +104,13 @@ class MainActivity : Activity() {
             if (isBroadcastRunning) {
                 requestStop()
             } else {
+                pendingEmergencyAfterPerm = false
                 requestPermissionsAndStart()
             }
+        }
+
+        emergencyDisableButton.setOnClickListener {
+            showEmergencyDisableConfirmDialog()
         }
 
         renderStatus("已关闭", defaultSubStatus(), false, WatchKeyService.COLOR_GRAY)
@@ -122,6 +142,12 @@ class MainActivity : Activity() {
         }
 
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        emergencyDialog?.dismiss()
+        emergencyDialog = null
+        super.onDestroy()
     }
 
     private fun requestPermissionsAndStart() {
@@ -184,6 +210,9 @@ class MainActivity : Activity() {
                 permissions.toTypedArray(),
                 REQUEST_PERMISSIONS
             )
+        } else if (pendingEmergencyAfterPerm) {
+            pendingEmergencyAfterPerm = false
+            triggerEmergencyDisableService()
         } else {
             startWatchKeyService()
         }
@@ -204,8 +233,14 @@ class MainActivity : Activity() {
         if (requestCode != REQUEST_PERMISSIONS) return
 
         if (hasBluetoothPermissions()) {
-            startWatchKeyService()
+            if (pendingEmergencyAfterPerm) {
+                pendingEmergencyAfterPerm = false
+                triggerEmergencyDisableService()
+            } else {
+                startWatchKeyService()
+            }
         } else {
+            pendingEmergencyAfterPerm = false
             renderStatus("无权限", "请授予蓝牙权限", false, WatchKeyService.COLOR_RED)
         }
     }
@@ -269,6 +304,45 @@ class MainActivity : Activity() {
             renderStatus("关闭中…", defaultSubStatus(), true, WatchKeyService.COLOR_GRAY, true)
         } catch (e: Exception) {
             renderStatus("关闭失败", e.message ?: "请重试", true, WatchKeyService.COLOR_RED)
+        }
+    }
+
+    private fun showEmergencyDisableConfirmDialog() {
+        emergencyDialog?.dismiss()
+        val built = HeyDialog.HeyBuilder(this)
+            .setContentViewStyle(HeyDialog.STYLE_TITLE_CONTENT)
+            .setTitle("紧急解除 PC？")
+            .setMessage("将移除电脑锁屏组件并暂停自动锁屏，之后可在电脑控制面板一键恢复")
+            .setButtonOrientation(LinearLayout.HORIZONTAL)
+            .setIsRound(resources.configuration.isScreenRound)
+            .setSwipeEnable(true)
+            .setImageNegativeButton(null) {
+                emergencyDialog?.dismiss()
+                emergencyDialog = null
+            }
+            .setImagePositiveButton(null) {
+                emergencyDialog?.dismiss()
+                emergencyDialog = null
+                pendingEmergencyAfterPerm = true
+                requestPermissionsAndStart()
+            }
+            .create()
+        emergencyDialog = built
+        built.show()
+    }
+
+    private fun triggerEmergencyDisableService() {
+        val intent = Intent(
+            this,
+            WatchKeyService::class.java
+        ).apply {
+            action = WatchKeyService.ACTION_EMERGENCY_DISABLE
+        }
+        try {
+            ContextCompat.startForegroundService(this, intent)
+            renderStatus("紧急解除中", "请靠近电脑等待确认", true, WatchKeyService.COLOR_RED)
+        } catch (e: Exception) {
+            renderStatus("指令失败", e.message ?: "请重试", isBroadcastRunning, WatchKeyService.COLOR_RED)
         }
     }
 

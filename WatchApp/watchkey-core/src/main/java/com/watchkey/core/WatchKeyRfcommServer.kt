@@ -19,6 +19,7 @@ enum class RfcommPeerEvent {
     CONNECTED,
     ENROLLED,
     UNLOCKED,
+    EMERGENCY_DISABLED,
     DISCONNECTED
 }
 
@@ -29,6 +30,8 @@ class WatchKeyRfcommServer(
     private val context: Context,
     private val gate: PresenceGate,
     private val clientTimeoutMs: Long = DEFAULT_CLIENT_TIMEOUT_MS,
+    private val isEmergencyDisablePending: () -> Boolean = { false },
+    private val onEmergencyDisableConsumed: (() -> Unit)? = null,
     private val onPeerEvent: ((RfcommPeerEvent) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
@@ -138,6 +141,30 @@ class WatchKeyRfcommServer(
                 val op = body[0].toInt() and 0xFF
                 val payload = body.copyOfRange(1, body.size)
                 Log.i(TAG, "收到 RFCOMM 请求：op=$op, payloadLen=${payload.size}")
+
+                // Emergency disable uses explicit user confirmation window and bypasses wrist-wear gating
+                // so the user can still disarm the PC even while holding the watch off-wrist.
+                if (op == 0x04) {
+                    if (payload.size != 16) {
+                        sendResponse(output, 0x02, ByteArray(0))
+                        return
+                    }
+                    if (!isEmergencyDisablePending()) {
+                        Log.w(TAG, "拒绝 EMERGENCY_DISABLE：当前无待发送的紧急解除请求")
+                        sendResponse(output, 0x01, ByteArray(0))
+                        return
+                    }
+                    val signingData =
+                        "WatchKey emergency disable v1".toByteArray(Charsets.UTF_8) +
+                            byteArrayOf(0x00) +
+                            payload
+                    val sig = WatchKeyKeyManager.sign(signingData)
+                    sendResponse(output, 0x00, sig)
+                    onEmergencyDisableConsumed?.invoke()
+                    onPeerEvent?.invoke(RfcommPeerEvent.EMERGENCY_DISABLED)
+                    Log.i(TAG, "RFCOMM EMERGENCY_DISABLE 签名已返回：len=${sig.size}")
+                    return
+                }
 
                 if (!gate.canSignBase()) {
                     Log.w(TAG, "基础门禁未通过，拒绝 RFCOMM 请求")

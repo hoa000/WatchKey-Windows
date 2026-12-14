@@ -4,6 +4,10 @@
 
 本项目基于公开 Windows API 独立实现，融合 **BLE 广播测距 + 经典蓝牙 RFCOMM 按需直连 + 双密钥信封加密保险库 + Session 0 `LocalSystem` 服务 + Windows Credential Provider V2**，在不屏蔽系统原生密码/PIN 登录入口的前提下提供近距无感解锁能力。
 
+> **免责声明（使用前必读）**
+> 本项目涉及 Windows 系统级登录组件（`Credential Provider`）与 `LocalSystem` 后台服务。尽管已内置原生密码/PIN 入口保留、安全模式自动旁路、崩溃熔断及手表端紧急解除等多重兜底保护，但受限于不同 Windows 版本、系统更新、第三方安全软件及蓝牙驱动环境差异，仍无法保证在所有机器上 100% 无异常。
+> **强烈建议先在 Windows 虚拟机（VMware / Hyper-V / VirtualBox）中完整自测安装、解锁、锁屏及紧急恢复流程通过后，再在主力电脑上实装。** 安装与使用本软件所产生的任何风险（包括但不限于系统登录异常、误锁或数据损失）均由使用者自行承担，作者不承担任何直接或间接责任。
+
 ---
 
 ## 核心特性
@@ -83,7 +87,7 @@ dotnet publish WatchKeyManager\WatchKeyManager.csproj -c Release -o WatchKeyMana
 .\Build-ReleaseInstaller.ps1
 ```
 
-编译产物输出至 `dist\WatchKeySetup-v1.0.0-win-x64.exe`。
+编译产物输出至 `dist\WatchKeySetup-v1.2.0-win-x64.exe`。
 
 ### 4. 构建手表端 APK
 
@@ -106,19 +110,35 @@ cd WatchApp
 - `config.ini` / `devices.json` / `status.json` / `vault.bin`
 - `watchkey-service.log` / `watchkey-cp.log`
 
-### Credential Provider 紧急恢复
-WatchKey 始终保留 Windows 原生密码与 PIN 登录入口。如怀疑 Credential Provider 影响登录界面，可通过以下任意方式零依赖移除（CLSID：`{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}`）：
+### Credential Provider 防砖与紧急恢复
+WatchKey 始终保留 Windows 原生密码与 PIN 登录入口，并在 `WatchKeyCredentialProvider.dll` 内置了三道防砖保护：
+- **安全模式自动旁路**：检测到系统处于安全模式（`SM_CLEANBOOT != 0`）时直接跳过加载。
+- **崩溃熔断（Crash Guard）**：核心路径连续 2 次异常未正常返回时自动熔断跳过，不再介入 `LogonUI`。
+- **手表远程紧急解除**：在手表 App 底部点击「紧急解除 PC」并二次确认后，手表通过 ECDSA 签名信道通知 `WatchKeyService` 立即写入 `emergency-disabled.flag`、暂停自动锁屏并移除 Credential Provider 注册表项（保留保险库与配对密钥）；用密码进入桌面后，在 **WatchKeyManager 主页顶部点击「一键恢复启用」** 即可秒恢复，无需重装或重配对。
 
-1. **管理员 PowerShell 一键卸载**：
+如怀疑 Credential Provider 影响登录界面，也可通过以下任意方式零依赖移除（CLSID：`{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}`）：
+
+1. **管理员 PowerShell 一键卸载（正常模式或安全模式）**：
    ```powershell
    .\NativeService\Uninstall-WatchKeySuite.ps1
    # 或零依赖紧急清理脚本：
    .\CredentialProvider\Scripts\Emergency-Remove-WatchKeyProvider.ps1
    ```
-2. **安全模式或 WinRE 命令行手动删除注册表项**：
+2. **安全模式命令行删除注册表项**：
    ```cmd
    reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}" /f
    reg delete "HKLM\SOFTWARE\Classes\CLSID\{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}" /f
+   ```
+3. **WinRE 恢复环境命令行离线移除**（注意：WinRE 中直接操作 `HKLM\SOFTWARE` 改的是内存盘而非 C 盘系统，需改名 DLL 或挂载离线注册表）：
+   ```cmd
+   :: 方法 A（最简单）：重命名 DLL，Windows 加载不到会自动跳过并显示原生密码框
+   ren "C:\Program Files\WatchKey\WatchKeyCredentialProvider.dll" WatchKeyCredentialProvider.dll.bak
+
+   :: 方法 B：挂载 C 盘离线注册表后删除对应项（如系统盘在 WinRE 中不是 C: 请先用 diskpart / dir 确认盘符）
+   reg load HKLM\OFFLINE C:\Windows\System32\config\SOFTWARE
+   reg delete "HKLM\OFFLINE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}" /f
+   reg delete "HKLM\OFFLINE\Classes\CLSID\{9C7B4E21-6A38-4F1D-9B2A-7E5C8D1F4A01}" /f
+   reg unload HKLM\OFFLINE
    ```
 
 ---

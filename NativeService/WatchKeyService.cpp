@@ -103,11 +103,13 @@ std::atomic<bool> g_systemSuspended{false};
 std::atomic<uint32_t> g_activeSessionId{0xFFFFFFFF};
 std::atomic<bool> g_unwrapInFlight{false};
 std::atomic<bool> g_preconnectInFlight{false};
+std::atomic<bool> g_emergencyCheckInFlight{false};
 std::atomic<bool> g_configReloadRequested{false};
 std::atomic<bool> g_bleRestartRequested{false};
 uint64_t g_serviceStartTickMs = 0;
 uint64_t g_lockedSinceTickMs = 0;
 uint64_t g_lastAutoLockTickMs = 0;
+uint64_t g_lastEmergencyCheckTickMs = 0;
 int g_bleWatcherStatus = -1;
 std::string g_lastGlobalEvent = "service_started";
 uint64_t g_lastStatusWriteTickMs = 0;
@@ -293,6 +295,7 @@ void WriteStatusJson(bool force = false) {
        << "\",\"pid\":" << static_cast<unsigned long>(GetCurrentProcessId())
        << ",\"session_id\":" << sid
        << ",\"session_locked\":" << (locked ? "true" : "false")
+       << ",\"emergency_disabled\":" << (GetFileAttributesW(WATCHKEY_EMERGENCY_FLAG_PATH) != INVALID_FILE_ATTRIBUTES ? "true" : "false")
        << ",\"ble_status\":" << bleStatus
        << ",\"raw_rssi\":" << primaryRaw
        << ",\"smoothed_rssi\":" << primarySmoothed
@@ -714,8 +717,61 @@ bool WriteExactOverlapped(HANDLE h, const void* buf, DWORD len, DWORD timeoutMs 
 
 void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev);
 void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRssi);
+void TriggerEmergencyDisableCheckAsync(const std::shared_ptr<DeviceRuntime>& dev);
+
+bool IsEmergencyDisabled() {
+    DWORD attrs = GetFileAttributesW(WATCHKEY_EMERGENCY_FLAG_PATH);
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+void UnregisterCredentialProviderKeys() {
+    std::wstring cpSubKey = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + WATCHKEY_PROVIDER_CLSID_STRING;
+    std::wstring clsidSubKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + WATCHKEY_PROVIDER_CLSID_STRING;
+    LSTATUS s1 = RegDeleteTreeW(HKEY_LOCAL_MACHINE, cpSubKey.c_str());
+    LSTATUS s2 = RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsidSubKey.c_str());
+    LogMsg(L"Emergency unregister CP registry keys: cpStatus=%ld clsidStatus=%ld", s1, s2);
+}
+
+void ExecuteEmergencyDisable(const std::string& deviceId, const std::string& deviceName) {
+    ClearActiveGrant(L"emergency disable from watch");
+    EnsureSecureDataDir();
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "emergency_disabled_at=%04u-%02u-%02u %02u:%02u:%02u\r\ndevice_id=%s\r\ndevice_name=%s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        deviceId.c_str(), deviceName.c_str());
+
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, WATCHKEY_EMERGENCY_FLAG_PATH, L"wb") == 0 && fp != nullptr) {
+        std::fwrite(buf, 1, std::strlen(buf), fp);
+        fclose(fp);
+    }
+
+    UnregisterCredentialProviderKeys();
+
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_lastGlobalEvent = "emergency_disabled_by_watch";
+        for (auto& d : g_devices) {
+            d->nearCount = 0;
+            d->farCount = 0;
+            d->farPendingSinceTickMs = 0;
+            if (d->cfg.deviceId == deviceId) {
+                d->lastEventText = "emergency_disabled";
+            }
+        }
+    }
+    LogMsg(L"EMERGENCY DISABLE executed by verified device [%ls/%ls]",
+           watchkey::crypto::Utf8ToWide(deviceId).c_str(),
+           watchkey::crypto::Utf8ToWide(deviceName).c_str());
+    WriteStatusJson(true);
+}
 
 bool CanTriggerUnlockOrPreconnect() {
+    if (IsEmergencyDisabled()) return false;
     return (g_displayOn.load() && !g_systemSuspended.load()) || g_dryRunUnwrap;
 }
 
@@ -1022,6 +1078,77 @@ void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRs
     }).detach();
 }
 
+void TriggerEmergencyDisableCheckAsync(const std::shared_ptr<DeviceRuntime>& dev) {
+    if (g_stopping.load() || !dev || !dev->transport || dev->idPubDer.empty()) return;
+    uint64_t now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (g_lastEmergencyCheckTickMs > 0 && (now - g_lastEmergencyCheckTickMs) < 2500ULL) {
+            return;
+        }
+        g_lastEmergencyCheckTickMs = now;
+    }
+
+    bool expected = false;
+    if (!g_emergencyCheckInFlight.compare_exchange_strong(expected, true)) return;
+
+    auto transport = dev->transport;
+    auto idPubCopy = dev->idPubDer;
+    auto devCfg = dev->cfg;
+
+    ++g_bgTaskCount;
+    std::thread([devCfg = std::move(devCfg), transport = std::move(transport), idPub = std::move(idPubCopy)]() {
+        struct ReleaseCount {
+            ~ReleaseCount() {
+                g_emergencyCheckInFlight.store(false);
+                --g_bgTaskCount;
+            }
+        } guard;
+
+        if (g_stopping.load()) return;
+        try {
+            init_apartment(apartment_type::multi_threaded);
+            LogMsg(L"Emergency disable BLE flag detected from [%ls/%ls]; verifying via RFCOMM...",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
+                   watchkey::crypto::Utf8ToWide(devCfg.name).c_str());
+
+            std::vector<uint8_t> nonce = watchkey::crypto::RandomBytes(16);
+            auto res = transport->Exchange(kWatchKeyOpEmergencyDisable, nonce, 10000);
+            if (!res.ok || res.data.empty()) {
+                LogMsg(L"Emergency disable verification rejected/failed [%ls]: status=%u err=%hs",
+                       watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
+                       static_cast<unsigned>(res.status),
+                       res.error.c_str());
+                uninit_apartment();
+                return;
+            }
+
+            static constexpr char kDomain[] = "WatchKey emergency disable v1";
+            std::vector<uint8_t> signingMsg;
+            signingMsg.reserve(sizeof(kDomain) + nonce.size());
+            signingMsg.insert(signingMsg.end(), kDomain, kDomain + sizeof(kDomain)); // includes trailing '\0'
+            signingMsg.insert(signingMsg.end(), nonce.begin(), nonce.end());
+
+            if (!watchkey::crypto::VerifyEcdsaP256Der(
+                    idPub, res.data.data(), res.data.size(), signingMsg.data(), signingMsg.size())) {
+                LogMsg(L"Emergency disable signature verification FAILED for [%ls]",
+                       watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str());
+                uninit_apartment();
+                return;
+            }
+
+            ExecuteEmergencyDisable(devCfg.deviceId, devCfg.name);
+            uninit_apartment();
+        } catch (const std::exception& ex) {
+            LogMsg(L"Emergency disable check exception [%ls]: %hs",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(), ex.what());
+        } catch (...) {
+            LogMsg(L"Emergency disable check unknown exception [%ls]",
+                   watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str());
+        }
+    }).detach();
+}
+
 void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uint8_t bleFlags) {
     if (g_stopping.load()) return;
 
@@ -1029,11 +1156,13 @@ void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uin
     bool inColdBootWindow = (g_serviceStartTickMs > 0) && ((now - g_serviceStartTickMs) <= 45000ULL);
     bool isOnDemand = (bleFlags & kWatchKeyBleFlagOnDemand) != 0;
     bool isCharging = (bleFlags & kWatchKeyBleFlagCharging) != 0;
+    bool isEmergencyDisable = (bleFlags & kWatchKeyBleFlagEmergencyDisable) != 0;
 
     std::shared_ptr<DeviceRuntime> target;
     bool shouldPreconnect = false;
     bool shouldUnwrap = false;
     bool shouldLock = false;
+    bool shouldCheckEmergency = false;
     int smoothed = rssi;
 
     {
@@ -1072,6 +1201,15 @@ void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uin
         smoothed = sorted[sorted.size() / 2];
         target->lastSmoothedRssi = smoothed;
 
+        if (isEmergencyDisable) {
+            shouldCheckEmergency = true;
+        }
+
+        if (IsEmergencyDisabled()) {
+            target->nearCount = 0;
+            target->farCount = 0;
+            target->farPendingSinceTickMs = 0;
+        } else {
         bool locked = g_sessionLocked.load() || g_dryRunUnwrap;
         if (locked) {
             target->farCount = 0;
@@ -1154,6 +1292,12 @@ void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uin
                 }
             }
         }
+        }
+    }
+
+    if (shouldCheckEmergency) {
+        TriggerEmergencyDisableCheckAsync(target);
+        return;
     }
 
     if (shouldUnwrap) {
@@ -1343,7 +1487,7 @@ void RunServiceCore() {
         }
 
         // Multi-device far-timeout auto-lock check
-        if (!g_sessionLocked.load()) {
+        if (!g_sessionLocked.load() && !IsEmergencyDisabled()) {
             bool timeoutLock = false;
             int idleSec = 15;
             {

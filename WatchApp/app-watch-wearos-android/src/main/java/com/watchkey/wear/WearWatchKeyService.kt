@@ -49,8 +49,23 @@ class WearWatchKeyService : Service() {
     @Volatile
     private var lastUnlockedAtMs = 0L
 
+    @Volatile
+    private var emergencyDisableUntilMs = 0L
+
+    @Volatile
+    private var lastEmergencyCompletedAtMs = 0L
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshAfterUnlock = Runnable { if (isRunning) publishCurrentState() }
+    private val emergencyTimeoutRunnable = Runnable {
+        if (emergencyDisableUntilMs > 0L && System.currentTimeMillis() >= emergencyDisableUntilMs) {
+            emergencyDisableUntilMs = 0L
+            if (isRunning) {
+                restartBleWithCurrentFlags()
+                publishCurrentState()
+            }
+        }
+    }
 
     private val offBodyListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
@@ -87,6 +102,12 @@ class WearWatchKeyService : Service() {
             startForeground(NOTIF_ID, notif)
         }
 
+        if (intent?.action == ACTION_EMERGENCY_DISABLE) {
+            emergencyDisableUntilMs = System.currentTimeMillis() + EMERGENCY_WINDOW_MS
+            uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+            uiHandler.postDelayed(emergencyTimeoutRunnable, EMERGENCY_WINDOW_MS + 200L)
+        }
+
         startSensorAndBle()
         return START_STICKY
     }
@@ -121,6 +142,7 @@ class WearWatchKeyService : Service() {
         bleBeacon.start(
             bleAdvertiser = adv,
             isCharging = !isOnWrist && isChargingNow(),
+            isEmergencyDisable = isEmergencyDisablePending(),
             onSuccess = {
                 isRunning = true
                 startRfcomm()
@@ -131,6 +153,20 @@ class WearWatchKeyService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
+        )
+    }
+
+    private fun isEmergencyDisablePending(): Boolean = emergencyDisableUntilMs > System.currentTimeMillis()
+
+    private fun restartBleWithCurrentFlags() {
+        val btMgr = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
+        val adv = btMgr?.adapter?.bluetoothLeAdvertiser ?: return
+        bleBeacon.start(
+            bleAdvertiser = adv,
+            isCharging = !isOnWrist && isChargingNow(),
+            isEmergencyDisable = isEmergencyDisablePending(),
+            onSuccess = { publishCurrentState() },
+            onFailure = {}
         )
     }
 
@@ -162,6 +198,18 @@ class WearWatchKeyService : Service() {
         val srv = WatchKeyRfcommServer(
             context = this,
             gate = gate,
+            isEmergencyDisablePending = { isEmergencyDisablePending() },
+            onEmergencyDisableConsumed = {
+                emergencyDisableUntilMs = 0L
+                lastEmergencyCompletedAtMs = System.currentTimeMillis()
+                uiHandler.post {
+                    uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+                    restartBleWithCurrentFlags()
+                    publishCurrentState()
+                    uiHandler.removeCallbacks(refreshAfterUnlock)
+                    uiHandler.postDelayed(refreshAfterUnlock, 8_000L)
+                }
+            },
             onPeerEvent = { ev ->
                 when (ev) {
                     RfcommPeerEvent.CONNECTED -> {
@@ -173,6 +221,10 @@ class WearWatchKeyService : Service() {
                         publishCurrentState()
                         uiHandler.removeCallbacks(refreshAfterUnlock)
                         uiHandler.postDelayed(refreshAfterUnlock, 8_000L)
+                    }
+                    RfcommPeerEvent.EMERGENCY_DISABLED -> {
+                        lastEmergencyCompletedAtMs = System.currentTimeMillis()
+                        publishCurrentState()
                     }
                     RfcommPeerEvent.ENROLLED -> publishCurrentState()
                     RfcommPeerEvent.DISCONNECTED -> {
@@ -201,14 +253,22 @@ class WearWatchKeyService : Service() {
 
     private fun publishCurrentState() {
         val recentlyUnlocked = (System.currentTimeMillis() - lastUnlockedAtMs) in 0..8_000L
+        val recentlyEmergencyDone = (System.currentTimeMillis() - lastEmergencyCompletedAtMs) in 0..8_000L
         val (title, color) = when {
+            isEmergencyDisablePending() -> "紧急解除中" to COLOR_RED
+            recentlyEmergencyDone -> "PC已解除" to COLOR_YELLOW
             offBodyRegistered && !isOnWrist && isChargingNow() -> "充电暂停" to COLOR_BLUE
             offBodyRegistered && !isOnWrist -> "已离腕" to COLOR_YELLOW
             recentlyUnlocked -> "刚刚解锁" to COLOR_GREEN
             isPcConnected -> "电脑已连" to COLOR_BLUE
             else -> "已就绪" to COLOR_GREEN
         }
-        publishState(true, title, buildSubStatus(true), color)
+        val sub = when {
+            isEmergencyDisablePending() -> "请靠近电脑等待生效"
+            recentlyEmergencyDone -> "可在电脑控制面板恢复"
+            else -> buildSubStatus(true)
+        }
+        publishState(true, title, sub, color)
     }
 
     private fun publishState(running: Boolean, status: String, sub: String, color: Int) {
@@ -227,6 +287,8 @@ class WearWatchKeyService : Service() {
 
     private fun stopAll() {
         uiHandler.removeCallbacks(refreshAfterUnlock)
+        uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+        emergencyDisableUntilMs = 0L
         isRunning = false
         isPcConnected = false
         bleBeacon.stop()
@@ -262,7 +324,9 @@ class WearWatchKeyService : Service() {
 
         const val ACTION_START = "com.watchkey.wear.START"
         const val ACTION_STOP = "com.watchkey.wear.STOP"
+        const val ACTION_EMERGENCY_DISABLE = "com.watchkey.wear.EMERGENCY_DISABLE"
         const val ACTION_STATUS = "com.watchkey.wear.STATUS"
+        private const val EMERGENCY_WINDOW_MS = 60_000L
         const val EXTRA_RUNNING = "extra_running"
         const val EXTRA_STATUS = "extra_status"
         const val EXTRA_SUB_STATUS = "extra_sub_status"

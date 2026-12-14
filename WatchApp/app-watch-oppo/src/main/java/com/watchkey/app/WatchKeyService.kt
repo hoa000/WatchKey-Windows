@@ -67,9 +67,25 @@ class WatchKeyService : Service() {
     @Volatile
     private var lastUnlockedAtMs = 0L
 
+    @Volatile
+    private var emergencyDisableUntilMs = 0L
+
+    @Volatile
+    private var lastEmergencyCompletedAtMs = 0L
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshAfterUnlockRunnable = Runnable {
         if (isServiceActive) publishCurrentUiState()
+    }
+    private val emergencyTimeoutRunnable = Runnable {
+        if (emergencyDisableUntilMs > 0L && System.currentTimeMillis() >= emergencyDisableUntilMs) {
+            emergencyDisableUntilMs = 0L
+            Log.i("WatchKeyEmergency", "紧急解除广播窗口已超时，恢复常规广播")
+            if (isServiceActive) {
+                restartAdvertisingWithCurrentFlags()
+                publishCurrentUiState()
+            }
+        }
     }
 
     private var unlockReceiverRegistered = false
@@ -161,6 +177,16 @@ class WatchKeyService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_EMERGENCY_DISABLE) {
+            if (!promoteToForeground()) {
+                publishState(false, "启动失败", "请检查通知权限", COLOR_RED)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            activateEmergencyDisableWindow()
+            return START_STICKY
         }
 
         if (intent?.action != null && intent.action != ACTION_START) {
@@ -259,6 +285,7 @@ class WatchKeyService : Service() {
                 bleAdvertiser = currentAdvertiser,
                 isCharging = !isOnWrist && isCharging(),
                 isOnDemand = false,
+                isEmergencyDisable = isEmergencyDisablePending(),
                 onSuccess = {
                     isAdvertising = true
                     isStarting = false
@@ -304,6 +331,8 @@ class WatchKeyService : Service() {
     }
 
     private fun stopAllInternal() {
+        uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+        emergencyDisableUntilMs = 0L
         bleBeacon.stop()
         advertiser = null
         isAdvertising = false
@@ -337,6 +366,51 @@ class WatchKeyService : Service() {
         startAdvertisingInternal()
     }
 
+    private fun isEmergencyDisablePending(): Boolean {
+        return emergencyDisableUntilMs > System.currentTimeMillis()
+    }
+
+    private fun restartAdvertisingWithCurrentFlags() {
+        if (!isServiceActive) return
+        val currentAdvertiser = advertiser ?: return
+        isAdvertising = false
+        isStarting = false
+        try {
+            bleBeacon.start(
+                bleAdvertiser = currentAdvertiser,
+                isCharging = !isOnWrist && isCharging(),
+                isOnDemand = false,
+                isEmergencyDisable = isEmergencyDisablePending(),
+                onSuccess = {
+                    isAdvertising = true
+                    isPausedForOffWrist = false
+                    publishCurrentUiState()
+                },
+                onFailure = { errorCode ->
+                    Log.e("WatchKeyEmergency", "切换广播标志失败：code=$errorCode")
+                }
+            )
+        } catch (e: Exception) {
+            Log.e("WatchKeyEmergency", "重启广播异常：${e.message}", e)
+        }
+    }
+
+    private fun activateEmergencyDisableWindow() {
+        emergencyDisableUntilMs = System.currentTimeMillis() + EMERGENCY_WINDOW_MS
+        uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+        uiHandler.postDelayed(emergencyTimeoutRunnable, EMERGENCY_WINDOW_MS + 200L)
+        Log.i("WatchKeyEmergency", "已开启紧急解除广播窗口（${EMERGENCY_WINDOW_MS}ms）")
+
+        if (isServiceActive && advertiser != null) {
+            startRfcommServer()
+            restartAdvertisingWithCurrentFlags()
+            publishCurrentUiState()
+        } else {
+            publishState(true, "紧急解除中", "正在靠近通知电脑…", COLOR_RED)
+            startBeaconAndRfcomm()
+        }
+    }
+
     private fun startRfcommServer() {
         if (rfcommServer != null) return
         val gate = object : PresenceGate {
@@ -365,6 +439,18 @@ class WatchKeyService : Service() {
         val server = WatchKeyRfcommServer(
             context = this,
             gate = gate,
+            isEmergencyDisablePending = { isEmergencyDisablePending() },
+            onEmergencyDisableConsumed = {
+                emergencyDisableUntilMs = 0L
+                lastEmergencyCompletedAtMs = System.currentTimeMillis()
+                uiHandler.post {
+                    uiHandler.removeCallbacks(emergencyTimeoutRunnable)
+                    restartAdvertisingWithCurrentFlags()
+                    publishCurrentUiState()
+                    uiHandler.removeCallbacks(refreshAfterUnlockRunnable)
+                    uiHandler.postDelayed(refreshAfterUnlockRunnable, 8_000L)
+                }
+            },
             onPeerEvent = { ev ->
                 when (ev) {
                     RfcommPeerEvent.CONNECTED -> {
@@ -376,6 +462,10 @@ class WatchKeyService : Service() {
                         publishCurrentUiState()
                         uiHandler.removeCallbacks(refreshAfterUnlockRunnable)
                         uiHandler.postDelayed(refreshAfterUnlockRunnable, 8_000L)
+                    }
+                    RfcommPeerEvent.EMERGENCY_DISABLED -> {
+                        lastEmergencyCompletedAtMs = System.currentTimeMillis()
+                        publishCurrentUiState()
                     }
                     RfcommPeerEvent.ENROLLED -> {
                         publishCurrentUiState()
@@ -409,14 +499,21 @@ class WatchKeyService : Service() {
             return
         }
         val recentlyUnlocked = (System.currentTimeMillis() - lastUnlockedAtMs) in 0..8_000L
+        val recentlyEmergencyDone = (System.currentTimeMillis() - lastEmergencyCompletedAtMs) in 0..8_000L
         val (title, color) = when {
+            isEmergencyDisablePending() -> "紧急解除中" to COLOR_RED
+            recentlyEmergencyDone -> "PC已解除" to COLOR_YELLOW
             !isOnWrist && isCharging() -> "充电暂停" to COLOR_BLUE
             !isOnWrist -> "已离腕" to COLOR_YELLOW
             recentlyUnlocked -> "刚刚解锁" to COLOR_GREEN
             isPcConnected -> "电脑已连" to COLOR_BLUE
             else -> "已就绪" to COLOR_GREEN
         }
-        val sub = buildSubStatus(true)
+        val sub = when {
+            isEmergencyDisablePending() -> "请靠近电脑等待生效"
+            recentlyEmergencyDone -> "可在电脑控制面板恢复"
+            else -> buildSubStatus(true)
+        }
         publishState(true, title, sub, color)
         updateNotification("$title · $sub")
     }
@@ -637,7 +734,9 @@ class WatchKeyService : Service() {
 
         const val ACTION_START = "com.watchkey.app.action.START_BROADCAST"
         const val ACTION_STOP = "com.watchkey.app.action.STOP_BROADCAST"
+        const val ACTION_EMERGENCY_DISABLE = "com.watchkey.app.action.EMERGENCY_DISABLE"
         const val ACTION_STATUS = "com.watchkey.app.action.BROADCAST_STATUS"
+        private const val EMERGENCY_WINDOW_MS = 60_000L
 
         const val EXTRA_RUNNING = "extra_running"
         const val EXTRA_STATUS = "extra_status"

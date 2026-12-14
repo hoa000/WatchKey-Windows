@@ -74,6 +74,19 @@
                     <StackPanel Margin="0,0,4,16">
                         <TextBlock Text="主页" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,14"/>
 
+                        <!-- Emergency disable / crash guard recovery banner -->
+                        <ui:Card x:Name="CardEmergencyBanner" Padding="16,14" Margin="0,0,0,14" Visibility="Collapsed" Background="#FFF4E5" BorderBrush="#F59E0B">
+                            <DockPanel>
+                                <ui:Button x:Name="BtnEmergencyRecover" DockPanel.Dock="Right" Content="一键恢复启用" Icon="{ui:SymbolIcon ArrowSync20}"
+                                           Appearance="Primary" Padding="14,7" VerticalAlignment="Center" Margin="14,0,0,0" Click="BtnEmergencyRecover_Click"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock x:Name="LblEmergencyTitle" Text="已处于紧急禁用状态" FontSize="14.5" FontWeight="SemiBold" Foreground="#9A3412"/>
+                                    <TextBlock x:Name="LblEmergencyDesc" Text="锁屏组件已移除且自动锁屏已暂停，保险库与配对密钥仍保留。点击右侧按钮可一键重新注册并恢复使用。"
+                                               FontSize="12.5" Foreground="#7C2D12" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </ui:Card>
+
                         <!-- First-time 3-step quick setup guide (auto-hides once all 3 steps are done) -->
                         <ui:Card x:Name="CardOnboarding" Padding="16,14" Margin="0,0,0,14" Visibility="Collapsed">
                             <StackPanel>
