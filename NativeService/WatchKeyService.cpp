@@ -98,6 +98,8 @@ bool g_grantPageLocked = false;
 std::atomic<bool> g_stopping{false};
 std::atomic<int> g_bgTaskCount{0};
 std::atomic<bool> g_sessionLocked{false};
+std::atomic<bool> g_displayOn{true};
+std::atomic<bool> g_systemSuspended{false};
 std::atomic<uint32_t> g_activeSessionId{0xFFFFFFFF};
 std::atomic<bool> g_unwrapInFlight{false};
 std::atomic<bool> g_preconnectInFlight{false};
@@ -713,6 +715,23 @@ bool WriteExactOverlapped(HANDLE h, const void* buf, DWORD len, DWORD timeoutMs 
 void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev);
 void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRssi);
 
+bool CanTriggerUnlockOrPreconnect() {
+    return (g_displayOn.load() && !g_systemSuspended.load()) || g_dryRunUnwrap;
+}
+
+void ResetNearStateAndClosePreconnect(const wchar_t* reason) {
+    ClearActiveGrant(reason);
+    std::vector<std::shared_ptr<watchkey::transport::ITransport>> ts;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        for (auto& d : g_devices) {
+            d->nearCount = 0;
+            if (d->transport) ts.push_back(d->transport);
+        }
+    }
+    for (auto& t : ts) t->ClosePreconnected();
+}
+
 void NotifyLogonUiActive(uint32_t sessionId) {
     g_activeSessionId.store(sessionId);
     bool wasLocked = g_sessionLocked.exchange(true);
@@ -720,7 +739,7 @@ void NotifyLogonUiActive(uint32_t sessionId) {
         LogMsg(L"LogonUI pipe query detected active lock/logon screen (session=%lu)", sessionId);
     }
 
-    if (HasActiveValidGrant() || g_unwrapInFlight.load()) return;
+    if (!CanTriggerUnlockOrPreconnect() || HasActiveValidGrant() || g_unwrapInFlight.load()) return;
 
     uint64_t now = GetTickCount64();
     bool inColdBootWindow = (g_serviceStartTickMs > 0) && ((now - g_serviceStartTickMs) <= 45000ULL);
@@ -864,7 +883,7 @@ DWORD WINAPI CpPipeThread(LPVOID) {
 }
 
 void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev) {
-    if (g_stopping.load() || !dev || !dev->transport) return;
+    if (g_stopping.load() || !CanTriggerUnlockOrPreconnect() || !dev || !dev->transport) return;
     bool expected = false;
     if (!g_preconnectInFlight.compare_exchange_strong(expected, true)) return;
 
@@ -892,7 +911,7 @@ void TriggerPreconnectAsync(const std::shared_ptr<DeviceRuntime>& dev) {
 }
 
 void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRssi) {
-    if (g_stopping.load() || !dev || !dev->transport || dev->idPubDer.empty()) return;
+    if (g_stopping.load() || !CanTriggerUnlockOrPreconnect() || !dev || !dev->transport || dev->idPubDer.empty()) return;
     bool expected = false;
     if (!g_unwrapInFlight.compare_exchange_strong(expected, true)) return;
 
@@ -1058,7 +1077,9 @@ void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uin
             target->farCount = 0;
             target->farPendingSinceTickMs = 0;
 
-            if (!HasActiveValidGrant() && !g_unwrapInFlight.load() && !isCharging) {
+            if (!CanTriggerUnlockOrPreconnect()) {
+                target->nearCount = 0;
+            } else if (!HasActiveValidGrant() && !g_unwrapInFlight.load() && !isCharging) {
                 // Respect device priority: if a higher-priority device was seen near within 3s and isn't cooling down, defer.
                 bool higherPriorityReady = false;
                 if (!isOnDemand) {
@@ -1243,7 +1264,7 @@ void RunServiceCore() {
     };
 
     tryStartWatcher(L"startup");
-    if (initLocked) {
+    if (initLocked && CanTriggerUnlockOrPreconnect()) {
         std::shared_ptr<DeviceRuntime> primary;
         {
             std::lock_guard<std::mutex> lk(g_stateMutex);
@@ -1428,9 +1449,30 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData
         return NO_ERROR;
     }
     if (control == SERVICE_CONTROL_POWEREVENT) {
-        if (eventType == PBT_APMRESUMEAUTOMATIC || eventType == PBT_APMRESUMESUSPEND) {
+        if (eventType == PBT_APMSUSPEND) {
+            bool prev = g_systemSuspended.exchange(true);
+            ResetNearStateAndClosePreconnect(L"PBT_APMSUSPEND");
+            if (!prev) {
+                LogMsg(L"Event: PBT_APMSUSPEND (unlock/preconnect suppressed until resume)");
+            }
+        } else if (eventType == PBT_APMRESUMEAUTOMATIC || eventType == PBT_APMRESUMESUSPEND) {
+            g_systemSuspended.store(false);
             LogMsg(L"Event: PBT_APMRESUME (type=%lu), requesting BLE watcher recovery", eventType);
             g_bleRestartRequested.store(true);
+        } else if (eventType == PBT_POWERSETTINGCHANGE && eventData != nullptr) {
+            auto* ps = reinterpret_cast<const POWERBROADCAST_SETTING*>(eventData);
+            if (IsEqualGUID(ps->PowerSetting, GUID_CONSOLE_DISPLAY_STATE) && ps->DataLength >= sizeof(DWORD)) {
+                DWORD displayState = *reinterpret_cast<const DWORD*>(ps->Data);
+                bool isOn = (displayState != 0);
+                bool prev = g_displayOn.exchange(isOn);
+                if (prev != isOn) {
+                    LogMsg(L"Event: GUID_CONSOLE_DISPLAY_STATE -> %lu (displayOn=%d)",
+                           displayState, isOn ? 1 : 0);
+                }
+                if (!isOn) {
+                    ResetNearStateAndClosePreconnect(L"DISPLAY_OFF");
+                }
+            }
         }
         return NO_ERROR;
     }
@@ -1493,9 +1535,22 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetSvcStatus(SERVICE_RUNNING);
 
+    HPOWERNOTIFY displayPowerNotify = RegisterPowerSettingNotification(
+        g_serviceStatusHandle,
+        &GUID_CONSOLE_DISPLAY_STATE,
+        DEVICE_NOTIFY_SERVICE_HANDLE
+    );
+    if (!displayPowerNotify) {
+        LogMsg(L"RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed gle=%lu", GetLastError());
+    }
+
     LogMsg(L"WatchKeyService started (Session 0 LocalSystem, multi-device, grantPageLocked=%d)", g_grantPageLocked ? 1 : 0);
     RunServiceCore();
 
+    if (displayPowerNotify) {
+        UnregisterPowerSettingNotification(displayPowerNotify);
+        displayPowerNotify = nullptr;
+    }
     CloseHandle(g_stopEvent);
     g_stopEvent = nullptr;
     if (g_grantPageLocked) {
