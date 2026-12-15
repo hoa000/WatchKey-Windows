@@ -25,6 +25,7 @@ public:
     virtual bool Preconnect() = 0;
     virtual ExchangeResult Exchange(uint8_t op, const std::vector<uint8_t>& payload, int64_t maxRttMs = 0) = 0;
     virtual void ClosePreconnected() = 0;
+    virtual void CancelInFlight() {}
     virtual void CloseAll() = 0;
 };
 

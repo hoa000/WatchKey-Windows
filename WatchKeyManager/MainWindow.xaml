@@ -170,7 +170,7 @@
                                     <TextBlock Text="手动锁屏后等待几秒再允许手表解锁，避免误触" FontSize="12" Opacity="0.62"/>
                                 </StackPanel>
                             </ui:CardControl.Header>
-                            <ui:NumberBox x:Name="NumHomePostLock" Width="120" Minimum="0" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomePostLock_ValueChanged"/>
+                            <ui:NumberBox x:Name="NumHomePostLock" Width="172" Minimum="0" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomePostLock_ValueChanged"/>
                         </ui:CardControl>
 
                         <ui:CardControl Icon="{ui:SymbolIcon ClockAlarm24}" Margin="0,0,0,8">
@@ -180,7 +180,7 @@
                                     <TextBlock Text="手表弹出解锁确认通知后等待轻触的最长时间，超时自动拒绝" FontSize="12" Opacity="0.62"/>
                                 </StackPanel>
                             </ui:CardControl.Header>
-                            <ui:NumberBox x:Name="NumHomeConfirmTimeout" Width="120" Minimum="5" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomeConfirmTimeout_ValueChanged"/>
+                            <ui:NumberBox x:Name="NumHomeConfirmTimeout" Width="172" Minimum="5" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomeConfirmTimeout_ValueChanged"/>
                         </ui:CardControl>
 
                         <ui:CardControl Icon="{ui:SymbolIcon Desktop24}">
@@ -287,7 +287,7 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="156"/>
                                             <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="112"/>
+                                            <ColumnDefinition Width="172"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                             <TextBlock Text="解锁信号强度 (dBm)" FontSize="13" VerticalAlignment="Center"/>
@@ -302,7 +302,7 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="156"/>
                                             <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="112"/>
+                                            <ColumnDefinition Width="172"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                             <TextBlock Text="锁屏信号强度 (dBm)" FontSize="13" VerticalAlignment="Center"/>

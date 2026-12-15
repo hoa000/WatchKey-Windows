@@ -39,6 +39,11 @@ constexpr winrt::guid kBleServiceWinrtUuid{
     0x7d2a0001, 0x8f3b, 0x4c91, {0xa2, 0xd0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}
 };
 
+// Modern Standby (S0 Low Power Idle) transition notification GUID (GUID_LOW_POWER_EPOCH)
+constexpr GUID kGuidLowPowerEpoch{
+    0x857a6132, 0xb99f, 0x4c0e, {0x99, 0xd2, 0x3e, 0x49, 0x68, 0x9c, 0x68, 0x2f}
+};
+
 constexpr uint64_t kMaxLogBytes = 2ULL * 1024ULL * 1024ULL;
 constexpr DWORD kPipeIoTimeoutMs = 3000;
 
@@ -87,6 +92,7 @@ std::wstring g_configPath = WATCHKEY_CONFIG_PATH;
 SERVICE_STATUS g_serviceStatus{};
 SERVICE_STATUS_HANDLE g_serviceStatusHandle = nullptr;
 HANDLE g_stopEvent = nullptr;
+HANDLE g_ctrlEvent = nullptr;
 HANDLE g_grantReadyEvent = nullptr;
 
 std::mutex g_logMutex;
@@ -99,6 +105,9 @@ std::atomic<bool> g_stopping{false};
 std::atomic<int> g_bgTaskCount{0};
 std::atomic<bool> g_sessionLocked{false};
 std::atomic<bool> g_displayOn{true};
+std::atomic<bool> g_monitorOn{true};
+std::atomic<bool> g_lidClosed{false};
+std::atomic<bool> g_lowPowerEpoch{false};
 std::atomic<bool> g_systemSuspended{false};
 std::atomic<uint32_t> g_activeSessionId{0xFFFFFFFF};
 std::atomic<bool> g_unwrapInFlight{false};
@@ -106,8 +115,15 @@ std::atomic<bool> g_preconnectInFlight{false};
 std::atomic<bool> g_emergencyCheckInFlight{false};
 std::atomic<bool> g_configReloadRequested{false};
 std::atomic<bool> g_bleRestartRequested{false};
+std::atomic<bool> g_powerStateDirty{false};
+std::atomic<bool> g_cancelTransportRequested{false};
+std::atomic<bool> g_sessionLockEventPending{false};
+std::atomic<bool> g_sessionUnlockEventPending{false};
+std::atomic<bool> g_consoleConnectEventPending{false};
+std::atomic<bool> g_resumeEventPending{false};
+std::atomic<uint32_t> g_lastResumeEventType{0};
 uint64_t g_serviceStartTickMs = 0;
-uint64_t g_lockedSinceTickMs = 0;
+std::atomic<uint64_t> g_lockedSinceTickMs{0};
 uint64_t g_lastAutoLockTickMs = 0;
 uint64_t g_lastEmergencyCheckTickMs = 0;
 int g_bleWatcherStatus = -1;
@@ -295,6 +311,11 @@ void WriteStatusJson(bool force = false) {
        << "\",\"pid\":" << static_cast<unsigned long>(GetCurrentProcessId())
        << ",\"session_id\":" << sid
        << ",\"session_locked\":" << (locked ? "true" : "false")
+       << ",\"display_on\":" << (g_displayOn.load() ? "true" : "false")
+       << ",\"monitor_on\":" << (g_monitorOn.load() ? "true" : "false")
+       << ",\"lid_closed\":" << (g_lidClosed.load() ? "true" : "false")
+       << ",\"low_power_epoch\":" << (g_lowPowerEpoch.load() ? "true" : "false")
+       << ",\"system_suspended\":" << (g_systemSuspended.load() ? "true" : "false")
        << ",\"emergency_disabled\":" << (GetFileAttributesW(WATCHKEY_EMERGENCY_FLAG_PATH) != INVALID_FILE_ATTRIBUTES ? "true" : "false")
        << ",\"ble_status\":" << bleStatus
        << ",\"raw_rssi\":" << primaryRaw
@@ -772,10 +793,15 @@ void ExecuteEmergencyDisable(const std::string& deviceId, const std::string& dev
 
 bool CanTriggerUnlockOrPreconnect() {
     if (IsEmergencyDisabled()) return false;
-    return (g_displayOn.load() && !g_systemSuspended.load()) || g_dryRunUnwrap;
+    if (g_dryRunUnwrap) return true;
+    return g_displayOn.load() &&
+           g_monitorOn.load() &&
+           !g_lidClosed.load() &&
+           !g_lowPowerEpoch.load() &&
+           !g_systemSuspended.load();
 }
 
-void ResetNearStateAndClosePreconnect(const wchar_t* reason) {
+void ResetNearStateAndCancelTransport(const wchar_t* reason) {
     ClearActiveGrant(reason);
     std::vector<std::shared_ptr<watchkey::transport::ITransport>> ts;
     {
@@ -785,7 +811,7 @@ void ResetNearStateAndClosePreconnect(const wchar_t* reason) {
             if (d->transport) ts.push_back(d->transport);
         }
     }
-    for (auto& t : ts) t->ClosePreconnected();
+    for (auto& t : ts) t->CancelInFlight();
 }
 
 void NotifyLogonUiActive(uint32_t sessionId) {
@@ -811,7 +837,8 @@ void NotifyLogonUiActive(uint32_t sessionId) {
             bool seenRecently = d->hasEverSeen && (now >= d->lastSeenTickMs) && ((now - d->lastSeenTickMs) <= 5000ULL);
             if (seenRecently && d->lastSmoothedRssi >= d->cfg.nearRssi && cooldownPassed) {
                 uint64_t postLockMs = static_cast<uint64_t>(g_global.postLockCooldownSec) * 1000ULL;
-                uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
+                uint64_t lockedSince = g_lockedSinceTickMs.load();
+                uint64_t lockedAgeMs = (lockedSince > 0 && now >= lockedSince) ? (now - lockedSince) : postLockMs;
                 if (inColdBootWindow || lockedAgeMs >= postLockMs) {
                     d->lastUnwrapAttemptTickMs = now;
                     rssiForLog = d->lastSmoothedRssi;
@@ -1027,6 +1054,10 @@ void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRs
                 LogMsg(L"UNWRAP succeeded [%ls] (connect=%lldms rtt=%lldms pre=%d) but session already unlocked; discarding",
                        watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
                        res.connectMs, res.rttMs, res.reusedPreconnect ? 1 : 0);
+            } else if (!CanTriggerUnlockOrPreconnect()) {
+                LogMsg(L"UNWRAP succeeded [%ls] (connect=%lldms rtt=%lldms pre=%d) but lid/display/power state suppressed unlock; discarding",
+                       watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
+                       res.connectMs, res.rttMs, res.reusedPreconnect ? 1 : 0);
             } else {
                 EnterCriticalSection(&g_grantLock);
                 WipeGrantLocked();
@@ -1113,6 +1144,8 @@ void TriggerEmergencyDisableCheckAsync(const std::shared_ptr<DeviceRuntime>& dev
                    watchkey::crypto::Utf8ToWide(devCfg.deviceId).c_str(),
                    watchkey::crypto::Utf8ToWide(devCfg.name).c_str());
 
+            // Interrupt any stale/hung unwrap or preconnect socket so emergency disable never stalls on mu_.
+            transport->CancelInFlight();
             std::vector<uint8_t> nonce = watchkey::crypto::RandomBytes(16);
             auto res = transport->Exchange(kWatchKeyOpEmergencyDisable, nonce, 10000);
             if (!res.ok || res.data.empty()) {
@@ -1237,7 +1270,8 @@ void HandleBleAdvertisement(int rssi, const std::string& advertisedDeviceId, uin
                 if (!higherPriorityReady) {
                     bool cooldownPassed = (now - target->lastUnwrapAttemptTickMs) >= static_cast<uint64_t>(g_global.retryCooldownSec) * 1000ULL;
                     uint64_t postLockMs = static_cast<uint64_t>(g_global.postLockCooldownSec) * 1000ULL;
-                    uint64_t lockedAgeMs = (g_lockedSinceTickMs > 0 && now >= g_lockedSinceTickMs) ? (now - g_lockedSinceTickMs) : postLockMs;
+                    uint64_t lockedSince = g_lockedSinceTickMs.load();
+                    uint64_t lockedAgeMs = (lockedSince > 0 && now >= lockedSince) ? (now - lockedSince) : postLockMs;
                     bool postLockPassed = g_dryRunUnwrap || inColdBootWindow || isOnDemand || (lockedAgeMs >= postLockMs);
                     bool preconnectWindow = g_dryRunUnwrap || inColdBootWindow || isOnDemand || (lockedAgeMs + 2000ULL >= postLockMs);
                     int requiredNearSamples = (inColdBootWindow || isOnDemand) ? 1 : target->cfg.nearSamples;
@@ -1422,9 +1456,79 @@ void RunServiceCore() {
 
     uint64_t nextBleRetryTickMs = 0;
     uint64_t bleBackoffMs = 1000;
+    bool lastLoggedDisplayOn = g_displayOn.load();
+    bool lastLoggedMonitorOn = g_monitorOn.load();
+    bool lastLoggedLidClosed = g_lidClosed.load();
+    bool lastLoggedLowPower = g_lowPowerEpoch.load();
+    bool lastLoggedSuspended = g_systemSuspended.load();
 
-    while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
+    auto waitNextLoop = [&]() -> bool {
+        if (g_ctrlEvent) {
+            HANDLE waits[2] = {g_stopEvent, g_ctrlEvent};
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
+            return w != WAIT_OBJECT_0;
+        }
+        return WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT;
+    };
+
+    while (waitNextLoop()) {
         uint64_t now = GetTickCount64();
+
+        if (g_resumeEventPending.exchange(false)) {
+            LogMsg(L"Event: PBT_APMRESUME (type=%lu), requesting BLE watcher recovery",
+                   static_cast<unsigned long>(g_lastResumeEventType.load()));
+        }
+
+        if (g_sessionLockEventPending.exchange(false)) {
+            int postLock = 5;
+            {
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                postLock = g_global.postLockCooldownSec;
+                for (auto& d : g_devices) d->nearCount = 0;
+            }
+            ClearActiveGrant(L"WTS_SESSION_LOCK");
+            LogMsg(L"Event: WTS_SESSION_LOCK (session=%lu, postLockCooldown=%ds)",
+                   static_cast<unsigned long>(g_activeSessionId.load()), postLock);
+        }
+
+        if (g_sessionUnlockEventPending.exchange(false)) {
+            ClearActiveGrant(L"WTS_SESSION_UNLOCK");
+            LogMsg(L"Event: WTS_SESSION_UNLOCK (session=%lu)",
+                   static_cast<unsigned long>(g_activeSessionId.load()));
+        }
+
+        if (g_consoleConnectEventPending.exchange(false)) {
+            uint32_t curSid = g_activeSessionId.load();
+            bool curLocked = false;
+            QueryConsoleSessionLockState(curSid, curLocked);
+            g_activeSessionId.store(curSid);
+            g_sessionLocked.store(curLocked);
+            LogMsg(L"Event: WTS_CONSOLE_CONNECT (session=%lu, locked=%d)", curSid, curLocked ? 1 : 0);
+        }
+
+        if (g_cancelTransportRequested.exchange(false)) {
+            ResetNearStateAndCancelTransport(L"power/session transition");
+        }
+
+        if (g_powerStateDirty.exchange(false)) {
+            bool disp = g_displayOn.load();
+            bool mon = g_monitorOn.load();
+            bool lid = g_lidClosed.load();
+            bool lpe = g_lowPowerEpoch.load();
+            bool susp = g_systemSuspended.load();
+            if (disp != lastLoggedDisplayOn || mon != lastLoggedMonitorOn ||
+                lid != lastLoggedLidClosed || lpe != lastLoggedLowPower || susp != lastLoggedSuspended) {
+                lastLoggedDisplayOn = disp;
+                lastLoggedMonitorOn = mon;
+                lastLoggedLidClosed = lid;
+                lastLoggedLowPower = lpe;
+                lastLoggedSuspended = susp;
+                LogMsg(L"Event: power state (display=%d monitor=%d lidClosed=%d lowPower=%d suspended=%d canUnlock=%d)",
+                       disp ? 1 : 0, mon ? 1 : 0, lid ? 1 : 0, lpe ? 1 : 0, susp ? 1 : 0,
+                       CanTriggerUnlockOrPreconnect() ? 1 : 0);
+            }
+            WriteStatusJson(true);
+        }
 
         bool reloadNow = g_configReloadRequested.exchange(false);
         if (!reloadNow) {
@@ -1477,8 +1581,8 @@ void RunServiceCore() {
                 bool prev = g_sessionLocked.exchange(locked);
                 if (prev != locked) {
                     if (locked) {
+                        g_lockedSinceTickMs.store(GetTickCount64());
                         std::lock_guard<std::mutex> lk(g_stateMutex);
-                        g_lockedSinceTickMs = GetTickCount64();
                         for (auto& d : g_devices) d->nearCount = 0;
                     }
                     LogMsg(L"Session state changed (polled): locked=%d session=%lu", locked ? 1 : 0, sid);
@@ -1583,6 +1687,8 @@ void SetSvcStatus(DWORD state, DWORD win32ExitCode = NO_ERROR) {
 }
 
 DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData, LPVOID) {
+    // STRICTLY NON-BLOCKING: SCM control handler must return immediately without acquiring
+    // mutexes, performing file I/O, or closing blocking transports.
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         SetSvcStatus(SERVICE_STOP_PENDING);
         g_stopping.store(true);
@@ -1591,32 +1697,52 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData
     }
     if (control == SERVICE_CONTROL_PARAMCHANGE) {
         g_configReloadRequested.store(true);
+        if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         return NO_ERROR;
     }
     if (control == SERVICE_CONTROL_POWEREVENT) {
         if (eventType == PBT_APMSUSPEND) {
-            bool prev = g_systemSuspended.exchange(true);
-            ResetNearStateAndClosePreconnect(L"PBT_APMSUSPEND");
-            if (!prev) {
-                LogMsg(L"Event: PBT_APMSUSPEND (unlock/preconnect suppressed until resume)");
-            }
+            g_systemSuspended.store(true);
+            g_cancelTransportRequested.store(true);
+            g_powerStateDirty.store(true);
+            if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         } else if (eventType == PBT_APMRESUMEAUTOMATIC || eventType == PBT_APMRESUMESUSPEND) {
             g_systemSuspended.store(false);
-            LogMsg(L"Event: PBT_APMRESUME (type=%lu), requesting BLE watcher recovery", eventType);
+            g_lastResumeEventType.store(eventType);
+            g_resumeEventPending.store(true);
             g_bleRestartRequested.store(true);
+            g_powerStateDirty.store(true);
+            if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         } else if (eventType == PBT_POWERSETTINGCHANGE && eventData != nullptr) {
             auto* ps = reinterpret_cast<const POWERBROADCAST_SETTING*>(eventData);
             if (IsEqualGUID(ps->PowerSetting, GUID_CONSOLE_DISPLAY_STATE) && ps->DataLength >= sizeof(DWORD)) {
                 DWORD displayState = *reinterpret_cast<const DWORD*>(ps->Data);
                 bool isOn = (displayState != 0);
-                bool prev = g_displayOn.exchange(isOn);
-                if (prev != isOn) {
-                    LogMsg(L"Event: GUID_CONSOLE_DISPLAY_STATE -> %lu (displayOn=%d)",
-                           displayState, isOn ? 1 : 0);
-                }
-                if (!isOn) {
-                    ResetNearStateAndClosePreconnect(L"DISPLAY_OFF");
-                }
+                g_displayOn.store(isOn);
+                if (!isOn) g_cancelTransportRequested.store(true);
+                g_powerStateDirty.store(true);
+                if (g_ctrlEvent) SetEvent(g_ctrlEvent);
+            } else if (IsEqualGUID(ps->PowerSetting, GUID_MONITOR_POWER_ON) && ps->DataLength >= sizeof(DWORD)) {
+                DWORD monitorState = *reinterpret_cast<const DWORD*>(ps->Data);
+                bool isOn = (monitorState != 0);
+                g_monitorOn.store(isOn);
+                if (!isOn) g_cancelTransportRequested.store(true);
+                g_powerStateDirty.store(true);
+                if (g_ctrlEvent) SetEvent(g_ctrlEvent);
+            } else if (IsEqualGUID(ps->PowerSetting, GUID_LIDSWITCH_STATE_CHANGE) && ps->DataLength >= sizeof(DWORD)) {
+                DWORD lidState = *reinterpret_cast<const DWORD*>(ps->Data);
+                bool isClosed = (lidState == 0);
+                g_lidClosed.store(isClosed);
+                if (isClosed) g_cancelTransportRequested.store(true);
+                g_powerStateDirty.store(true);
+                if (g_ctrlEvent) SetEvent(g_ctrlEvent);
+            } else if (IsEqualGUID(ps->PowerSetting, kGuidLowPowerEpoch) && ps->DataLength >= sizeof(DWORD)) {
+                DWORD lowPowerState = *reinterpret_cast<const DWORD*>(ps->Data);
+                bool inLowPower = (lowPowerState != 0);
+                g_lowPowerEpoch.store(inLowPower);
+                if (inLowPower) g_cancelTransportRequested.store(true);
+                g_powerStateDirty.store(true);
+                if (g_ctrlEvent) SetEvent(g_ctrlEvent);
             }
         }
         return NO_ERROR;
@@ -1627,35 +1753,19 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData
         if (eventType == WTS_SESSION_LOCK) {
             g_activeSessionId.store(sid);
             g_sessionLocked.store(true);
-            int postLock = 5;
-            {
-                std::lock_guard<std::mutex> lk(g_stateMutex);
-                g_lockedSinceTickMs = GetTickCount64();
-                postLock = g_global.postLockCooldownSec;
-                for (auto& d : g_devices) d->nearCount = 0;
-            }
-            ClearActiveGrant(L"WTS_SESSION_LOCK");
-            LogMsg(L"Event: WTS_SESSION_LOCK (session=%lu, postLockCooldown=%ds)", sid, postLock);
+            g_lockedSinceTickMs.store(GetTickCount64());
+            g_sessionLockEventPending.store(true);
+            if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         } else if (eventType == WTS_SESSION_UNLOCK) {
             g_activeSessionId.store(sid);
             g_sessionLocked.store(false);
-            ClearActiveGrant(L"WTS_SESSION_UNLOCK");
-            std::vector<std::shared_ptr<watchkey::transport::ITransport>> ts;
-            {
-                std::lock_guard<std::mutex> lk(g_stateMutex);
-                for (auto& d : g_devices) {
-                    if (d->transport) ts.push_back(d->transport);
-                }
-            }
-            for (auto& t : ts) t->ClosePreconnected();
-            LogMsg(L"Event: WTS_SESSION_UNLOCK (session=%lu)", sid);
+            g_sessionUnlockEventPending.store(true);
+            g_cancelTransportRequested.store(true);
+            if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         } else if (eventType == WTS_CONSOLE_CONNECT) {
-            uint32_t curSid = sid;
-            bool curLocked = false;
-            QueryConsoleSessionLockState(curSid, curLocked);
-            g_activeSessionId.store(curSid);
-            g_sessionLocked.store(curLocked);
-            LogMsg(L"Event: WTS_CONSOLE_CONNECT (session=%lu, locked=%d)", curSid, curLocked ? 1 : 0);
+            g_activeSessionId.store(sid);
+            g_consoleConnectEventPending.store(true);
+            if (g_ctrlEvent) SetEvent(g_ctrlEvent);
         }
         return NO_ERROR;
     }
@@ -1678,6 +1788,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     InitializeCriticalSection(&g_grantLock);
     g_grantPageLocked = VirtualLock(&g_grant, sizeof(g_grant)) != FALSE;
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_ctrlEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     SetSvcStatus(SERVICE_RUNNING);
 
     HPOWERNOTIFY displayPowerNotify = RegisterPowerSettingNotification(
@@ -1689,15 +1800,70 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         LogMsg(L"RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed gle=%lu", GetLastError());
     }
 
+    HPOWERNOTIFY monitorPowerNotify = RegisterPowerSettingNotification(
+        g_serviceStatusHandle,
+        &GUID_MONITOR_POWER_ON,
+        DEVICE_NOTIFY_SERVICE_HANDLE
+    );
+    if (!monitorPowerNotify) {
+        LogMsg(L"RegisterPowerSettingNotification(GUID_MONITOR_POWER_ON) failed gle=%lu", GetLastError());
+    }
+
+    HPOWERNOTIFY lidPowerNotify = RegisterPowerSettingNotification(
+        g_serviceStatusHandle,
+        &GUID_LIDSWITCH_STATE_CHANGE,
+        DEVICE_NOTIFY_SERVICE_HANDLE
+    );
+    if (!lidPowerNotify) {
+        LogMsg(L"RegisterPowerSettingNotification(GUID_LIDSWITCH_STATE_CHANGE) failed gle=%lu", GetLastError());
+    }
+
+    HPOWERNOTIFY lowPowerNotify = RegisterPowerSettingNotification(
+        g_serviceStatusHandle,
+        &kGuidLowPowerEpoch,
+        DEVICE_NOTIFY_SERVICE_HANDLE
+    );
+    if (!lowPowerNotify) {
+        LogMsg(L"RegisterPowerSettingNotification(GUID_LOW_POWER_EPOCH) failed gle=%lu", GetLastError());
+    }
+
+    HPOWERNOTIFY suspendResumeNotify = RegisterSuspendResumeNotification(
+        g_serviceStatusHandle,
+        DEVICE_NOTIFY_SERVICE_HANDLE
+    );
+    if (!suspendResumeNotify) {
+        LogMsg(L"RegisterSuspendResumeNotification failed gle=%lu", GetLastError());
+    }
+
     LogMsg(L"WatchKeyService started (Session 0 LocalSystem, multi-device, grantPageLocked=%d)", g_grantPageLocked ? 1 : 0);
     RunServiceCore();
 
+    if (suspendResumeNotify) {
+        UnregisterSuspendResumeNotification(suspendResumeNotify);
+        suspendResumeNotify = nullptr;
+    }
+    if (lowPowerNotify) {
+        UnregisterPowerSettingNotification(lowPowerNotify);
+        lowPowerNotify = nullptr;
+    }
+    if (lidPowerNotify) {
+        UnregisterPowerSettingNotification(lidPowerNotify);
+        lidPowerNotify = nullptr;
+    }
+    if (monitorPowerNotify) {
+        UnregisterPowerSettingNotification(monitorPowerNotify);
+        monitorPowerNotify = nullptr;
+    }
     if (displayPowerNotify) {
         UnregisterPowerSettingNotification(displayPowerNotify);
         displayPowerNotify = nullptr;
     }
     CloseHandle(g_stopEvent);
     g_stopEvent = nullptr;
+    if (g_ctrlEvent) {
+        CloseHandle(g_ctrlEvent);
+        g_ctrlEvent = nullptr;
+    }
     if (g_grantPageLocked) {
         VirtualUnlock(&g_grant, sizeof(g_grant));
         g_grantPageLocked = false;

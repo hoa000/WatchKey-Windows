@@ -309,9 +309,124 @@ namespace
         return hbmp;
     }
 
+    bool WaitOverlappedWithTimeout(
+        HANDLE pipe,
+        OVERLAPPED& ov,
+        HANDLE stopEvent,
+        uint64_t deadlineTickMs,
+        DWORD& outBytes)
+    {
+        outBytes = 0;
+        uint64_t now = GetTickCount64();
+        DWORD waitMs = (now < deadlineTickMs) ? static_cast<DWORD>(deadlineTickMs - now) : 0u;
+        DWORD waitRes = WAIT_TIMEOUT;
+        if (stopEvent != nullptr)
+        {
+            HANDLE waits[2] = { stopEvent, ov.hEvent };
+            waitRes = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+            if (waitRes != WAIT_OBJECT_0 + 1)
+            {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                return false;
+            }
+        }
+        else
+        {
+            waitRes = WaitForSingleObject(ov.hEvent, waitMs);
+            if (waitRes != WAIT_OBJECT_0)
+            {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                return false;
+            }
+        }
+        return GetOverlappedResult(pipe, &ov, &outBytes, FALSE) != FALSE;
+    }
+
+    bool WriteExactOverlappedTimeout(
+        HANDLE pipe,
+        const void* buf,
+        DWORD len,
+        HANDLE stopEvent,
+        uint64_t deadlineTickMs)
+    {
+        HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (hEv == nullptr) return false;
+        const BYTE* p = static_cast<const BYTE*>(buf);
+        DWORD total = 0;
+        bool ok = true;
+        while (total < len)
+        {
+            ResetEvent(hEv);
+            OVERLAPPED ov = {};
+            ov.hEvent = hEv;
+            DWORD n = 0;
+            if (!WriteFile(pipe, p + total, len - total, &n, &ov))
+            {
+                if (GetLastError() != ERROR_IO_PENDING ||
+                    !WaitOverlappedWithTimeout(pipe, ov, stopEvent, deadlineTickMs, n))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (n == 0)
+            {
+                ok = false;
+                break;
+            }
+            total += n;
+        }
+        CloseHandle(hEv);
+        return ok;
+    }
+
+    bool ReadExactOverlappedTimeout(
+        HANDLE pipe,
+        void* buf,
+        DWORD len,
+        HANDLE stopEvent,
+        uint64_t deadlineTickMs)
+    {
+        HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (hEv == nullptr) return false;
+        BYTE* p = static_cast<BYTE*>(buf);
+        DWORD total = 0;
+        bool ok = true;
+        while (total < len)
+        {
+            ResetEvent(hEv);
+            OVERLAPPED ov = {};
+            ov.hEvent = hEv;
+            DWORD n = 0;
+            if (!ReadFile(pipe, p + total, len - total, &n, &ov))
+            {
+                if (GetLastError() != ERROR_IO_PENDING ||
+                    !WaitOverlappedWithTimeout(pipe, ov, stopEvent, deadlineTickMs, n))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (n == 0)
+            {
+                ok = false;
+                break;
+            }
+            total += n;
+        }
+        CloseHandle(hEv);
+        return ok;
+    }
+
     bool QueryAuthPipe(
         uint32_t command,
-        WatchKeyCpResponse& outResp)
+        WatchKeyCpResponse& outResp,
+        DWORD timeoutMs = 500,
+        HANDLE stopEvent = nullptr)
     {
         ZeroMemory(&outResp, sizeof(outResp));
 
@@ -321,19 +436,43 @@ namespace
             return false;
         }
 
-        HANDLE pipe = CreateFileW(
-            WATCHKEY_CP_PIPE_NAME,
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            nullptr,
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            nullptr);
-
+        const uint64_t deadlineTickMs = GetTickCount64() + timeoutMs;
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            if (stopEvent != nullptr && WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT)
+            {
+                return false;
+            }
+            pipe = CreateFileW(
+                WATCHKEY_CP_PIPE_NAME,
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                nullptr);
+            if (pipe != INVALID_HANDLE_VALUE)
+            {
+                break;
+            }
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_BUSY && attempt == 0)
+            {
+                uint64_t now = GetTickCount64();
+                DWORD remain = (now < deadlineTickMs) ? static_cast<DWORD>(deadlineTickMs - now) : 0u;
+                if (remain > 0)
+                {
+                    WaitNamedPipeW(WATCHKEY_CP_PIPE_NAME, remain > 200u ? 200u : remain);
+                    continue;
+                }
+            }
+            CpDiagLog(L"CreateFileW(%ls) failed err=%lu session=%lu",
+                WATCHKEY_CP_PIPE_NAME, err, sessionId);
+            return false;
+        }
         if (pipe == INVALID_HANDLE_VALUE)
         {
-            CpDiagLog(L"CreateFileW(%ls) failed err=%lu session=%lu",
-                WATCHKEY_CP_PIPE_NAME, GetLastError(), sessionId);
             return false;
         }
 
@@ -343,23 +482,8 @@ namespace
         req.sessionId = sessionId;
         BCryptGenRandom(nullptr, req.nonce, sizeof(req.nonce), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 
-        DWORD written = 0;
-        BOOL ok = WriteFile(pipe, &req, sizeof(req), &written, nullptr) && written == sizeof(req);
-        if (ok)
-        {
-            DWORD total = 0;
-            BYTE* dst = reinterpret_cast<BYTE*>(&outResp);
-            while (total < sizeof(outResp))
-            {
-                DWORD n = 0;
-                if (!ReadFile(pipe, dst + total, static_cast<DWORD>(sizeof(outResp) - total), &n, nullptr) || n == 0)
-                {
-                    ok = FALSE;
-                    break;
-                }
-                total += n;
-            }
-        }
+        bool ok = WriteExactOverlappedTimeout(pipe, &req, sizeof(req), stopEvent, deadlineTickMs) &&
+                  ReadExactOverlappedTimeout(pipe, &outResp, sizeof(outResp), stopEvent, deadlineTickMs);
 
         CloseHandle(pipe);
 
@@ -367,6 +491,11 @@ namespace
             outResp.version != WATCHKEY_STAGE2_VERSION ||
             memcmp(outResp.echoNonce, req.nonce, sizeof(req.nonce)) != 0)
         {
+            if (!ok)
+            {
+                CpDiagLog(L"QueryAuthPipe cmd=%lu timed out or failed (timeout=%lums, session=%lu)",
+                    static_cast<unsigned long>(command), static_cast<unsigned long>(timeoutMs), sessionId);
+            }
             SecureZeroMemory(&outResp, sizeof(outResp));
             return false;
         }
@@ -636,7 +765,7 @@ namespace
             if (pcpsiOptionalStatusIcon != nullptr) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
             WatchKeyCpResponse resp = {};
-            if (!QueryAuthPipe(WATCHKEY_CP_CMD_CONSUME_GRANT, resp) ||
+            if (!QueryAuthPipe(WATCHKEY_CP_CMD_CONSUME_GRANT, resp, 1000) ||
                 resp.status != WATCHKEY_CP_STATUS_AUTHORIZED ||
                 _wcsicmp(resp.userSid, m_userSid) != 0)
             {
@@ -1008,7 +1137,7 @@ namespace
                 }
 
                 WatchKeyCpResponse resp = {};
-                if (QueryAuthPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp) &&
+                if (QueryAuthPipe(WATCHKEY_CP_CMD_QUERY_STATUS, resp, 500, self->m_watchStopEvent) &&
                     resp.status == WATCHKEY_CP_STATUS_AUTHORIZED &&
                     resp.grantId != 0 &&
                     resp.grantId != self->m_lastSeenGrantId)

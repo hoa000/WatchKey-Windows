@@ -9,6 +9,7 @@
 #include <winrt/Windows.Networking.Sockets.h>
 #include <winrt/Windows.Storage.Streams.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -35,40 +36,88 @@ public:
     const char* TypeName() const override { return "rfcomm"; }
 
     void ClosePreconnected() override {
-        std::lock_guard<std::mutex> lock(mu_);
-        DisposePreSocketLocked();
+        winrt::Windows::Networking::Sockets::StreamSocket toClose{nullptr};
+        {
+            std::lock_guard<std::mutex> lock(preMu_);
+            if (preSocket_) {
+                toClose = std::move(preSocket_);
+                preSocket_ = nullptr;
+            }
+        }
+        if (toClose) {
+            try { toClose.Close(); } catch (...) {}
+        }
+    }
+
+    void CancelInFlight() override {
+        ClosePreconnected();
+        winrt::Windows::Networking::Sockets::StreamSocket active{nullptr};
+        {
+            std::lock_guard<std::mutex> lock(activeMu_);
+            active = activeSocket_;
+        }
+        if (active) {
+            try { active.Close(); } catch (...) {}
+        }
     }
 
     void CloseAll() override {
+        CancelInFlight();
         std::lock_guard<std::mutex> lock(mu_);
         DisposeServiceLocked();
     }
 
     bool Preconnect() override {
-        std::lock_guard<std::mutex> lock(mu_);
-        try {
+        {
+            std::lock_guard<std::mutex> preLock(preMu_);
             if (preSocket_) {
                 auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - preConnectedAt_).count();
                 if (age < 12000) {
                     return true;
                 }
-                DisposePreSocketLocked();
             }
+        }
+
+        std::lock_guard<std::mutex> lock(mu_);
+        winrt::Windows::Networking::Sockets::StreamSocket sock{nullptr};
+        try {
+            {
+                std::lock_guard<std::mutex> preLock(preMu_);
+                if (preSocket_) {
+                    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - preConnectedAt_).count();
+                    if (age < 12000) {
+                        return true;
+                    }
+                }
+            }
+            ClosePreconnected();
             if (!EnsureServiceLocked(false)) {
                 return false;
             }
-            winrt::Windows::Networking::Sockets::StreamSocket sock;
-            sock.ConnectAsync(
-                service_.ConnectionHostName(),
-                service_.ConnectionServiceName(),
-                winrt::Windows::Networking::Sockets::SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
-            ).get();
-            preSocket_ = std::move(sock);
-            preConnectedAt_ = std::chrono::steady_clock::now();
+            sock = winrt::Windows::Networking::Sockets::StreamSocket();
+            SetActiveSocket(sock);
+            AwaitWithTimeout(
+                sock.ConnectAsync(
+                    service_.ConnectionHostName(),
+                    service_.ConnectionServiceName(),
+                    winrt::Windows::Networking::Sockets::SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
+                ),
+                6000,
+                "preconnect"
+            );
+            ClearActiveSocket();
+            {
+                std::lock_guard<std::mutex> preLock(preMu_);
+                preSocket_ = std::move(sock);
+                preConnectedAt_ = std::chrono::steady_clock::now();
+            }
             return true;
         } catch (...) {
-            DisposePreSocketLocked();
+            ClearActiveSocket();
+            if (sock) { try { sock.Close(); } catch (...) {} }
+            ClosePreconnected();
             return false;
         }
     }
@@ -76,6 +125,9 @@ public:
     ExchangeResult Exchange(uint8_t op, const std::vector<uint8_t>& payload, int64_t maxRttMs = 0) override {
         std::lock_guard<std::mutex> lock(mu_);
         ExchangeResult res;
+        const int64_t readHeaderTimeoutMs = (maxRttMs > 0)
+            ? std::clamp<int64_t>(maxRttMs + 2000, 5000, 65000)
+            : 65000;
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             winrt::Windows::Networking::Sockets::StreamSocket sock{nullptr};
@@ -83,16 +135,24 @@ public:
             auto tConnStart = std::chrono::steady_clock::now();
 
             try {
-                if (attempt == 0 && preSocket_) {
-                    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - preConnectedAt_).count();
-                    if (age < 15000) {
-                        sock = std::move(preSocket_);
-                        preSocket_ = nullptr;
-                        fromPre = true;
-                    } else {
-                        DisposePreSocketLocked();
+                if (attempt == 0) {
+                    winrt::Windows::Networking::Sockets::StreamSocket expired{nullptr};
+                    {
+                        std::lock_guard<std::mutex> preLock(preMu_);
+                        if (preSocket_) {
+                            auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - preConnectedAt_).count();
+                            if (age < 15000) {
+                                sock = std::move(preSocket_);
+                                preSocket_ = nullptr;
+                                fromPre = true;
+                            } else {
+                                expired = std::move(preSocket_);
+                                preSocket_ = nullptr;
+                            }
+                        }
                     }
+                    if (expired) { try { expired.Close(); } catch (...) {} }
                 }
 
                 if (!sock) {
@@ -101,11 +161,18 @@ public:
                         continue;
                     }
                     sock = winrt::Windows::Networking::Sockets::StreamSocket();
-                    sock.ConnectAsync(
-                        service_.ConnectionHostName(),
-                        service_.ConnectionServiceName(),
-                        winrt::Windows::Networking::Sockets::SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
-                    ).get();
+                    SetActiveSocket(sock);
+                    AwaitWithTimeout(
+                        sock.ConnectAsync(
+                            service_.ConnectionHostName(),
+                            service_.ConnectionServiceName(),
+                            winrt::Windows::Networking::Sockets::SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
+                        ),
+                        8000,
+                        "connect"
+                    );
+                } else {
+                    SetActiveSocket(sock);
                 }
 
                 res.reusedPreconnect = fromPre;
@@ -123,13 +190,13 @@ public:
                 if (!payload.empty()) {
                     writer.WriteBytes(payload);
                 }
-                writer.StoreAsync().get();
+                AwaitWithTimeout(writer.StoreAsync(), 5000, "write");
 
-                if (reader.LoadAsync(2).get() < 2) {
+                if (AwaitWithTimeout(reader.LoadAsync(2), readHeaderTimeoutMs, "read_header") < 2) {
                     throw std::runtime_error("Truncated RFCOMM response header");
                 }
                 uint16_t respLen = reader.ReadUInt16();
-                if (respLen == 0 || reader.LoadAsync(respLen).get() < respLen) {
+                if (respLen == 0 || AwaitWithTimeout(reader.LoadAsync(respLen), 5000, "read_body") < respLen) {
                     throw std::runtime_error("Truncated RFCOMM response body");
                 }
 
@@ -143,6 +210,7 @@ public:
 
                 writer.DetachStream();
                 reader.DetachStream();
+                ClearActiveSocket();
                 sock.Close();
 
                 res.status = status;
@@ -162,10 +230,12 @@ public:
                 res.ok = true;
                 return res;
             } catch (winrt::hresult_error const& ex) {
+                ClearActiveSocket();
                 if (sock) { try { sock.Close(); } catch (...) {} }
                 if (!fromPre) DisposeServiceLocked();
                 res.error = "WinRT error hr=" + std::to_string(static_cast<int32_t>(ex.code()));
             } catch (std::exception const& ex) {
+                ClearActiveSocket();
                 if (sock) { try { sock.Close(); } catch (...) {} }
                 if (!fromPre) DisposeServiceLocked();
                 res.error = ex.what();
@@ -175,15 +245,31 @@ public:
     }
 
 private:
-    void DisposePreSocketLocked() {
-        if (preSocket_) {
-            try { preSocket_.Close(); } catch (...) {}
-            preSocket_ = nullptr;
+    template <typename AsyncOp>
+    static auto AwaitWithTimeout(AsyncOp const& op, int64_t timeoutMs, const char* stageName) {
+        using winrt::Windows::Foundation::AsyncStatus;
+        auto status = op.wait_for(std::chrono::milliseconds(timeoutMs));
+        if (status != AsyncStatus::Completed) {
+            try { op.Cancel(); } catch (...) {}
+            if (status == AsyncStatus::Started) {
+                throw std::runtime_error(std::string("RFCOMM timeout during ") + stageName);
+            }
         }
+        return op.GetResults();
+    }
+
+    void SetActiveSocket(winrt::Windows::Networking::Sockets::StreamSocket const& sock) {
+        std::lock_guard<std::mutex> lock(activeMu_);
+        activeSocket_ = sock;
+    }
+
+    void ClearActiveSocket() {
+        std::lock_guard<std::mutex> lock(activeMu_);
+        activeSocket_ = nullptr;
     }
 
     void DisposeServiceLocked() {
-        DisposePreSocketLocked();
+        ClosePreconnected();
         if (service_) {
             try { service_.Close(); } catch (...) {}
             service_ = nullptr;
@@ -200,7 +286,11 @@ private:
         }
         DisposeServiceLocked();
 
-        auto dev = winrt::Windows::Devices::Bluetooth::BluetoothDevice::FromBluetoothAddressAsync(btAddr_).get();
+        auto dev = AwaitWithTimeout(
+            winrt::Windows::Devices::Bluetooth::BluetoothDevice::FromBluetoothAddressAsync(btAddr_),
+            5000,
+            "device_lookup"
+        );
         if (!dev) return false;
 
         auto svcId = winrt::Windows::Devices::Bluetooth::Rfcomm::RfcommServiceId::FromUuid(kRfcommWinrtUuid);
@@ -208,10 +298,18 @@ private:
             ? winrt::Windows::Devices::Bluetooth::BluetoothCacheMode::Uncached
             : winrt::Windows::Devices::Bluetooth::BluetoothCacheMode::Cached;
 
-        auto res = dev.GetRfcommServicesForIdAsync(svcId, cacheMode).get();
+        auto res = AwaitWithTimeout(
+            dev.GetRfcommServicesForIdAsync(svcId, cacheMode),
+            6000,
+            "sdp_lookup"
+        );
         if (!forceUncached &&
             (res.Error() != winrt::Windows::Devices::Bluetooth::BluetoothError::Success || res.Services().Size() == 0)) {
-            res = dev.GetRfcommServicesForIdAsync(svcId, winrt::Windows::Devices::Bluetooth::BluetoothCacheMode::Uncached).get();
+            res = AwaitWithTimeout(
+                dev.GetRfcommServicesForIdAsync(svcId, winrt::Windows::Devices::Bluetooth::BluetoothCacheMode::Uncached),
+                6000,
+                "sdp_lookup_uncached"
+            );
         }
         if (res.Error() != winrt::Windows::Devices::Bluetooth::BluetoothError::Success || res.Services().Size() == 0) {
             dev.Close();
@@ -224,9 +322,12 @@ private:
 
     uint64_t btAddr_;
     std::mutex mu_;
+    std::mutex preMu_;
+    std::mutex activeMu_;
     winrt::Windows::Devices::Bluetooth::BluetoothDevice device_{nullptr};
     winrt::Windows::Devices::Bluetooth::Rfcomm::RfcommDeviceService service_{nullptr};
     winrt::Windows::Networking::Sockets::StreamSocket preSocket_{nullptr};
+    winrt::Windows::Networking::Sockets::StreamSocket activeSocket_{nullptr};
     std::chrono::steady_clock::time_point preConnectedAt_{};
 };
 
