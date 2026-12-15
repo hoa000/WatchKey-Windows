@@ -1005,6 +1005,7 @@ void TriggerUnwrapAsync(const std::shared_ptr<DeviceRuntime>& dev, int triggerRs
             policy.maxRttMsSilent = globalSnap.maxRttMsSilent;
             policy.maxRttMsConfirmed = globalSnap.maxRttMsConfirmed;
             policy.maxRttMsBiometric = globalSnap.maxRttMsBiometric;
+            policy.watchConfirmTimeoutMs = std::clamp(globalSnap.watchConfirmTimeoutSec, 5, 60) * 1000;
 
             watchkey::vault::UnwrapResult res;
             watchkey::vault::UnwrapCredentialWithDevice(

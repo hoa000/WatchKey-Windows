@@ -1,7 +1,6 @@
 package com.watchkey.wear
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,18 +9,24 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.Switch
+import android.widget.ScrollView
+import android.widget.TextClock
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.watchkey.core.WatchKeyScheduleManager
+import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
 
 class WearMainActivity : AppCompatActivity() {
@@ -29,7 +34,7 @@ class WearMainActivity : AppCompatActivity() {
     private lateinit var dotView: View
     private lateinit var mainStatusText: TextView
     private lateinit var subStatusText: TextView
-    private lateinit var actionBtn: Button
+    private lateinit var actionBtn: TextView
     private var running = false
     private var receiverRegistered = false
     private var pendingEmergencyAfterPerm = false
@@ -49,34 +54,65 @@ class WearMainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val dp = resources.displayMetrics.density
-        fun Int.dp() = (this * dp).toInt()
+        window.statusBarColor = WearCapsuleTheme.BG_BLACK
+        window.navigationBarColor = WearCapsuleTheme.BG_BLACK
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
+        val dp = { v: Float -> WearCapsuleTheme.dp(this, v) }
+        val screenH = resources.displayMetrics.heightPixels
+        val contentW = WearCapsuleTheme.contentWidthPx(this)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(WearCapsuleTheme.BG_BLACK)
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
 
-        // Fixed top title + 2-line fixed-height status zone (never shifts button)
+        // 第一屏：占满完整表盘高度，圆屏安全区居中排布
+        val primaryPage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, screenH)
+        }
+
         val topZone = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(24.dp(), 18.dp(), 24.dp(), 0)
+            setPadding(dp(24f), dp(14f), dp(24f), 0)
         }
+
+        val clockView = TextClock(this).apply {
+            format24Hour = "HH:mm"
+            format12Hour = "HH:mm"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(WearCapsuleTheme.TEXT_HINT)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }
+
         val title = TextView(this).apply {
             text = "WatchKey"
-            textSize = 13f
-            setTextColor(Color.parseColor("#B0B0B0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.parseColor("#C8C8CC"))
             gravity = Gravity.CENTER
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2f) }
         }
+
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, 22.dp()
-            ).apply { topMargin = 8.dp() }
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(24f)
+            ).apply { topMargin = dp(10f) }
         }
         dotView = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(8.dp(), 8.dp()).apply { rightMargin = 6.dp() }
+            layoutParams = LinearLayout.LayoutParams(dp(8f), dp(8f)).apply { rightMargin = dp(6f) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(WearWatchKeyService.COLOR_GRAY)
@@ -84,9 +120,10 @@ class WearMainActivity : AppCompatActivity() {
         }
         mainStatusText = TextView(this).apply {
             text = "已关闭"
-            textSize = 15f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(WearCapsuleTheme.TEXT_PRIMARY)
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -95,82 +132,172 @@ class WearMainActivity : AppCompatActivity() {
 
         subStatusText = TextView(this).apply {
             text = defaultSub()
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#9A9A9A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(WearCapsuleTheme.TEXT_SECONDARY)
             gravity = Gravity.CENTER
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 18.dp()
-            ).apply { topMargin = 2.dp() }
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(18f)
+            ).apply { topMargin = dp(3f) }
         }
+
+        topZone.addView(clockView)
         topZone.addView(title)
         topZone.addView(statusRow)
         topZone.addView(subStatusText)
-        root.addView(topZone, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP
-        ))
+        primaryPage.addView(
+            topZone,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        )
 
-        // Center anchored fixed-position button
-        actionBtn = Button(this).apply {
-            text = "开启"
-            isAllCaps = false
+        // 首屏视觉中心：自绘胶囊主按钮（对标 OPPO HeyShapeButton）
+        val mainBtnWidth = (contentW - dp(12f)).coerceAtLeast(dp(140f))
+        actionBtn = WearCapsuleViews.createCapsuleButton(
+            context = this,
+            text = "开启",
+            fillColor = WearCapsuleTheme.ACCENT_BLUE,
+            textSizeSp = 14.5f
+        ).apply {
             setOnClickListener {
                 if (running) {
-                    startService(Intent(this@WearMainActivity, WearWatchKeyService::class.java).setAction(WearWatchKeyService.ACTION_STOP))
+                    startService(
+                        Intent(this@WearMainActivity, WearWatchKeyService::class.java)
+                            .setAction(WearWatchKeyService.ACTION_STOP)
+                    )
                 } else {
                     pendingEmergencyAfterPerm = false
                     requestPermsAndStart()
                 }
             }
         }
-        root.addView(actionBtn, FrameLayout.LayoutParams(128.dp(), 42.dp(), Gravity.CENTER).apply {
-            topMargin = 14.dp()
-        })
+        primaryPage.addView(
+            actionBtn,
+            FrameLayout.LayoutParams(mainBtnWidth, dp(46f), Gravity.CENTER).apply {
+                topMargin = dp(24f)
+            }
+        )
 
-        // Fixed bottom safe-zone switch + emergency disarm link
-        val prefs = getSharedPreferences(WatchKeyVaultKeyManager.PREFS_NAME, MODE_PRIVATE)
-        val bottomZone = LinearLayout(this).apply {
+        val hint = TextView(this).apply {
+            text = "下滑更多"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(WearCapsuleTheme.TEXT_HINT)
+            setPadding(dp(12f), dp(4f), dp(12f), dp(4f))
+            setOnClickListener { scroll.smoothScrollTo(0, screenH) }
+        }
+        primaryPage.addView(
+            hint,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(12f) }
+        )
+        container.addView(primaryPage)
+
+        // 第二屏：OPPO 风格深灰圆角胶囊卡片列表 + 警戒红胶囊按钮
+        val secondaryPage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            minimumHeight = screenH
+            setPadding(dp(18f), dp(26f), dp(18f), dp(44f))
         }
-        val bottomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+
+        val prefs = getSharedPreferences(WatchKeyVaultKeyManager.PREFS_NAME, MODE_PRIVATE)
+
+        // 1. 解锁确认开关卡片
+        val (confirmCard, _) = WearCapsuleViews.createSwitchCard(
+            context = this,
+            title = "解锁确认",
+            initialChecked = prefs.getBoolean(WearWatchKeyService.KEY_CONFIRM_POPUP, false)
+        ) { checked ->
+            prefs.edit().putBoolean(WearWatchKeyService.KEY_CONFIRM_POPUP, checked).apply()
         }
-        val swLabel = TextView(this).apply {
-            text = "解锁确认"
-            textSize = 12f
-            setTextColor(Color.parseColor("#CCCCCC"))
-            setPadding(0, 0, 8.dp(), 0)
-        }
-        val sw = Switch(this).apply {
-            isChecked = prefs.getBoolean(WearWatchKeyService.KEY_CONFIRM_POPUP, false)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean(WearWatchKeyService.KEY_CONFIRM_POPUP, checked).apply()
+        secondaryPage.addView(confirmCard)
+
+        // 2. 后台保活开关卡片
+        val (keepAliveCard, _) = WearCapsuleViews.createSwitchCard(
+            context = this,
+            title = "后台保活",
+            subtitle = "防系统杀后台 · 强保活",
+            initialChecked = WatchKeyScheduleStore.isKeepAliveEnabled(this)
+        ) { checked ->
+            WatchKeyScheduleStore.setKeepAliveEnabled(this, checked)
+            if (checked) {
+                val pm = getSystemService(POWER_SERVICE) as? PowerManager
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        })
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            if (WearWatchKeyService.runtimeRunning) {
+                startService(
+                    Intent(this, WearWatchKeyService::class.java)
+                        .setAction(WearWatchKeyService.ACTION_REFRESH_KEEP_ALIVE)
+                )
             }
         }
-        bottomRow.addView(swLabel)
-        bottomRow.addView(sw)
+        (keepAliveCard.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10f)
+        secondaryPage.addView(keepAliveCard)
 
-        val emergencyBtn = TextView(this).apply {
-            text = "紧急解除 PC"
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#FF7A6B"))
-            setPadding(12.dp(), 4.dp(), 12.dp(), 4.dp())
+        // 3. 定时运行开关卡片 + 4. 运行时段卡片
+        val initSch = WatchKeyScheduleStore.loadSchedule(this)
+        lateinit var rangeValueText: TextView
+
+        val (scheduleCard, schSw) = WearCapsuleViews.createSwitchCard(
+            context = this,
+            title = "定时运行",
+            initialChecked = initSch.enabled
+        ) { checked ->
+            val updated = WatchKeyScheduleStore.loadSchedule(this).copy(enabled = checked)
+            WatchKeyScheduleStore.saveSchedule(this, updated)
+            WatchKeyScheduleManager.syncAlarms(this, WearScheduleReceiver::class.java)
+            rangeValueText.text = updated.formatRange()
+        }
+        (scheduleCard.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10f)
+        secondaryPage.addView(scheduleCard)
+
+        val (rangeCard, rangeVal) = WearCapsuleViews.createValueCard(
+            context = this,
+            title = "运行时段",
+            valueText = initSch.formatRange()
+        ) {
+            showWearScheduleDialog { newRange ->
+                schSw.setChecked(true, animate = true, notify = false)
+                rangeValueText.text = newRange
+            }
+        }
+        rangeValueText = rangeVal
+        (rangeCard.layoutParams as LinearLayout.LayoutParams).topMargin = dp(8f)
+        secondaryPage.addView(rangeCard)
+
+        // 5. 警戒红胶囊按钮：紧急解除 PC
+        val emergencyBtn = WearCapsuleViews.createCapsuleButton(
+            context = this,
+            text = "紧急解除 PC",
+            fillColor = WearCapsuleTheme.DANGER_RED,
+            textSizeSp = 13.5f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(contentW, dp(44f)).apply {
+                topMargin = dp(14f)
+            }
             setOnClickListener { showEmergencyDisableDialog() }
         }
-        bottomZone.addView(bottomRow)
-        bottomZone.addView(emergencyBtn)
-        root.addView(bottomZone, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        ).apply { bottomMargin = 10.dp() })
+        secondaryPage.addView(emergencyBtn)
 
-        setContentView(root)
+        container.addView(secondaryPage)
+        scroll.addView(container)
+        setContentView(scroll)
     }
 
     override fun onStart() {
@@ -206,7 +333,21 @@ class WearMainActivity : AppCompatActivity() {
         mainStatusText.text = status
         subStatusText.text = sub
         (dotView.background as? GradientDrawable)?.setColor(color)
-        actionBtn.text = if (isRunning) "关闭" else "开启"
+        if (isRunning) {
+            actionBtn.text = "关闭"
+            WearCapsuleViews.updateCapsuleButtonStyle(
+                button = actionBtn,
+                fillColor = WearCapsuleTheme.NEUTRAL_BTN,
+                strokeColor = WearCapsuleTheme.STROKE_SUBTLE,
+                strokeWidthDp = 1f
+            )
+        } else {
+            actionBtn.text = "开启"
+            WearCapsuleViews.updateCapsuleButtonStyle(
+                button = actionBtn,
+                fillColor = WearCapsuleTheme.ACCENT_BLUE
+            )
+        }
     }
 
     private fun requestPermsAndStart() {
@@ -247,14 +388,37 @@ class WearMainActivity : AppCompatActivity() {
     }
 
     private fun showEmergencyDisableDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("紧急解除 PC 锁屏组件？")
-            .setMessage("将向电脑发送签名指令，移除 Windows 锁屏组件并暂停自动锁屏。之后可在电脑 WatchKey 控制面板一键恢复。")
-            .setPositiveButton("确认解除") { _, _ ->
+        WearCapsuleViews.showCircleConfirmDialog(
+            context = this,
+            title = "紧急解除 PC 锁屏？",
+            message = "将向电脑发送签名指令，移除锁屏组件并暂停自动锁屏，之后可在电脑控制面板恢复。",
+            positiveColor = WearCapsuleTheme.DANGER_RED,
+            onConfirm = {
                 pendingEmergencyAfterPerm = true
                 requestPermsAndStart()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
+    }
+
+    private fun showWearScheduleDialog(onSaved: (String) -> Unit) {
+        val current = WatchKeyScheduleStore.loadSchedule(this)
+        WearCapsuleViews.showScheduleTimePickerDialog(
+            context = this,
+            initStartHour = current.startHour,
+            initStartMinute = current.startMinute,
+            initEndHour = current.endHour,
+            initEndMinute = current.endMinute
+        ) { startH, startM, endH, endM ->
+            val updated = WatchKeyScheduleStore.loadSchedule(this).copy(
+                enabled = true,
+                startHour = startH,
+                startMinute = startM,
+                endHour = endH,
+                endMinute = endM
+            )
+            WatchKeyScheduleStore.saveSchedule(this, updated)
+            WatchKeyScheduleManager.syncAlarms(this, WearScheduleReceiver::class.java)
+            onSaved(updated.formatRange())
+        }
     }
 }

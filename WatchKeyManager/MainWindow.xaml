@@ -173,6 +173,16 @@
                             <ui:NumberBox x:Name="NumHomePostLock" Width="120" Minimum="0" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomePostLock_ValueChanged"/>
                         </ui:CardControl>
 
+                        <ui:CardControl Icon="{ui:SymbolIcon ClockAlarm24}" Margin="0,0,0,8">
+                            <ui:CardControl.Header>
+                                <StackPanel>
+                                    <TextBlock Text="手表确认弹窗超时（秒）" FontSize="14" FontWeight="Medium"/>
+                                    <TextBlock Text="手表弹出解锁确认通知后等待轻触的最长时间，超时自动拒绝" FontSize="12" Opacity="0.62"/>
+                                </StackPanel>
+                            </ui:CardControl.Header>
+                            <ui:NumberBox x:Name="NumHomeConfirmTimeout" Width="120" Minimum="5" Maximum="60" SmallChange="1" MaxDecimalPlaces="0" ValueChanged="HomeConfirmTimeout_ValueChanged"/>
+                        </ui:CardControl>
+
                         <ui:CardControl Icon="{ui:SymbolIcon Desktop24}">
                             <ui:CardControl.Header>
                                 <StackPanel>

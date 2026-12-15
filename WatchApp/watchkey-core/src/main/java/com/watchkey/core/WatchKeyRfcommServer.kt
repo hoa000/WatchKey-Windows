@@ -105,24 +105,31 @@ class WatchKeyRfcommServer(
     }
 
     private fun handleClientWithTimeout(socket: BluetoothSocket) {
-        val watchdog = timeoutScheduler?.schedule({
-            try {
-                if (socket.isConnected) {
-                    Log.w(TAG, "RFCOMM 客户端连接超时（${clientTimeoutMs}ms），强制关闭")
-                    socket.close()
-                }
-            } catch (_: Exception) {
-            }
-        }, clientTimeoutMs, TimeUnit.MILLISECONDS)
+        val watchdogRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>(null)
+        fun scheduleWatchdog(timeoutMs: Long) {
+            watchdogRef.getAndSet(
+                timeoutScheduler?.schedule({
+                    try {
+                        if (socket.isConnected) {
+                            Log.w(TAG, "RFCOMM 客户端连接超时（${timeoutMs}ms），强制关闭")
+                            socket.close()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }, timeoutMs, TimeUnit.MILLISECONDS)
+            )?.cancel(false)
+        }
+
+        scheduleWatchdog(clientTimeoutMs)
 
         try {
-            handleClient(socket)
+            handleClient(socket, ::scheduleWatchdog)
         } finally {
-            watchdog?.cancel(false)
+            watchdogRef.getAndSet(null)?.cancel(false)
         }
     }
 
-    private fun handleClient(socket: BluetoothSocket) {
+    private fun handleClient(socket: BluetoothSocket, extendTimeout: (Long) -> Unit) {
         onPeerEvent?.invoke(RfcommPeerEvent.CONNECTED)
         try {
             socket.use { s ->
@@ -188,8 +195,8 @@ class WatchKeyRfcommServer(
                     }
 
                     0x01 -> {
-                        if (payload.size != 16 + 65 + 256 + 64) {
-                            Log.w(TAG, "拒绝 UNWRAP：payload 长度不匹配（expect=401, got=${payload.size}）")
+                        if (payload.size != 401 && payload.size != 403) {
+                            Log.w(TAG, "拒绝 UNWRAP：payload 长度不匹配（expect=401/403, got=${payload.size}）")
                             sendResponse(output, 0x02, ByteArray(0))
                             return
                         }
@@ -197,6 +204,12 @@ class WatchKeyRfcommServer(
                         val pcEphPub = payload.copyOfRange(16, 81)
                         val wrappedDek = payload.copyOfRange(81, 337)
                         val pcSigRaw64 = payload.copyOfRange(337, 401)
+                        val confirmTimeoutMs: Long = if (payload.size == 403) {
+                            val rawMs = ((payload[401].toInt() and 0xFF) shl 8) or (payload[402].toInt() and 0xFF)
+                            rawMs.toLong().coerceIn(3_000L, 60_000L)
+                        } else {
+                            12_000L
+                        }
 
                         if (!WatchKeyVaultKeyManager.verifyPcUnwrapSignature(
                                 context = context,
@@ -219,7 +232,8 @@ class WatchKeyRfcommServer(
                             GateDecision.ALLOW_SILENT -> 0x00
                             GateDecision.REQUIRE_USER_CONFIRM,
                             GateDecision.REQUIRE_BIOMETRIC -> {
-                                val conf = gate.requestConfirmation(decision)
+                                extendTimeout(maxOf(clientTimeoutMs, confirmTimeoutMs + 6_000L))
+                                val conf = gate.requestConfirmation(decision, confirmTimeoutMs)
                                 if (!conf.approved) {
                                     sendResponse(output, 0x01, ByteArray(0))
                                     return

@@ -1,6 +1,5 @@
 package com.watchkey.wear
 
-import android.app.AlertDialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,13 +7,20 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,7 +63,8 @@ object WearConfirmCoordinator {
     private var activeResult = AtomicBoolean(false)
     private var activeResolved = AtomicBoolean(false)
 
-    fun requestUserConfirmation(context: Context): Boolean {
+    fun requestUserConfirmation(context: Context, timeoutMs: Long = CONFIRM_TIMEOUT_MS): Boolean {
+        val effectiveTimeoutMs = timeoutMs.coerceIn(3_000L, 60_000L)
         val appCtx = context.applicationContext
         val reqId = requestSeq.incrementAndGet()
         val latch = CountDownLatch(1)
@@ -80,7 +87,7 @@ object WearConfirmCoordinator {
 
         return try {
             val completed = try {
-                latch.await(CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                latch.await(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 false
             }
@@ -221,7 +228,6 @@ class WearConfirmActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val decided = AtomicBoolean(false)
     private val timeoutRunnable = Runnable { finishWith(false) }
-    private var dialog: AlertDialog? = null
     private var requestId: Long = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -232,16 +238,105 @@ class WearConfirmActivity : AppCompatActivity() {
             setTurnScreenOn(true)
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = WearCapsuleTheme.BG_BLACK
+        window.navigationBarColor = WearCapsuleTheme.BG_BLACK
 
-        dialog = AlertDialog.Builder(this)
-            .setTitle("解锁电脑？")
-            .setMessage("Windows 正在请求解锁，请确认")
-            .setPositiveButton("同意") { _, _ -> finishWith(true) }
-            .setNegativeButton("拒绝") { _, _ -> finishWith(false) }
-            .setOnCancelListener { finishWith(false) }
-            .create()
-        dialog?.show()
+        val dp = { v: Float -> WearCapsuleTheme.dp(this, v) }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(WearCapsuleTheme.BG_BLACK)
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24f), dp(22f), dp(24f), dp(20f))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+
+        val badge = TextView(this).apply {
+            text = "WatchKey"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(WearCapsuleTheme.ACCENT_BLUE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
+            setPadding(dp(10f), dp(3f), dp(10f), dp(3f))
+            background = WearCapsuleTheme.capsuleDrawable(
+                context = this@WearConfirmActivity,
+                fillColor = 0xFF132A46.toInt()
+            )
+        }
+
+        val titleView = TextView(this).apply {
+            text = "解锁电脑？"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(WearCapsuleTheme.TEXT_PRIMARY)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10f) }
+        }
+
+        val msgView = TextView(this).apply {
+            text = "Windows 正在请求解锁\n点击 ✓ 确认放行"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(WearCapsuleTheme.TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2f).toFloat(), 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                WearCapsuleTheme.contentWidthPx(this@WearConfirmActivity),
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(18f) }
+        }
+
+        val btnSize = dp(50f)
+        val denyBtn = CircleGlyphButton(this, isCheck = false, fillColor = WearCapsuleTheme.NEUTRAL_BTN).apply {
+            contentDescription = "拒绝"
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply {
+                marginEnd = dp(22f)
+            }
+            setOnClickListener { finishWith(false) }
+        }
+        val approveBtn = CircleGlyphButton(this, isCheck = true, fillColor = WearCapsuleTheme.ACCENT_BLUE).apply {
+            contentDescription = "同意"
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize)
+            setOnClickListener { finishWith(true) }
+        }
+
+        btnRow.addView(denyBtn)
+        btnRow.addView(approveBtn)
+        content.addView(badge)
+        content.addView(titleView)
+        content.addView(msgView)
+        content.addView(btnRow)
+        root.addView(content)
+        setContentView(root)
+
         handler.postDelayed(timeoutRunnable, WearConfirmCoordinator.CONFIRM_TIMEOUT_MS)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+            finishWith(true)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun finishWith(approved: Boolean) {
@@ -249,7 +344,6 @@ class WearConfirmActivity : AppCompatActivity() {
             handler.removeCallbacks(timeoutRunnable)
             WearConfirmCoordinator.resolve(requestId, approved)
             WearConfirmCoordinator.cancelNotification(this)
-            dialog?.dismiss()
             finish()
         }
     }

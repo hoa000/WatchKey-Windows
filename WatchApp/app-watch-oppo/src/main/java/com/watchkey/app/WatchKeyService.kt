@@ -32,6 +32,7 @@ import com.watchkey.core.RfcommPeerEvent
 import com.watchkey.core.WatchKeyBleAdvertiser
 import com.watchkey.core.WatchKeyKeyManager
 import com.watchkey.core.WatchKeyRfcommServer
+import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
 
 /**
@@ -179,6 +180,14 @@ class WatchKeyService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_REFRESH_KEEP_ALIVE) {
+            if (isServiceActive) {
+                promoteToForeground()
+                publishCurrentUiState()
+            }
+            return if (WatchKeyScheduleStore.isKeepAliveEnabled(this)) START_STICKY else START_NOT_STICKY
+        }
+
         if (intent?.action == ACTION_EMERGENCY_DISABLE) {
             if (!promoteToForeground()) {
                 publishState(false, "启动失败", "请检查通知权限", COLOR_RED)
@@ -186,7 +195,7 @@ class WatchKeyService : Service() {
                 return START_NOT_STICKY
             }
             activateEmergencyDisableWindow()
-            return START_STICKY
+            return if (WatchKeyScheduleStore.isKeepAliveEnabled(this)) START_STICKY else START_NOT_STICKY
         }
 
         if (intent?.action != null && intent.action != ACTION_START) {
@@ -202,7 +211,7 @@ class WatchKeyService : Service() {
 
         publishState(true, "启动中…", buildSubStatus(true), COLOR_BLUE)
         startBeaconAndRfcomm()
-        return START_STICKY
+        return if (WatchKeyScheduleStore.isKeepAliveEnabled(this)) START_STICKY else START_NOT_STICKY
     }
 
     private fun promoteToForeground(): Boolean {
@@ -428,8 +437,8 @@ class WatchKeyService : Service() {
                 }
             }
 
-            override fun requestConfirmation(decision: GateDecision): ConfirmationResult {
-                val approved = WatchKeyConfirmCoordinator.requestUserConfirmation(this@WatchKeyService)
+            override fun requestConfirmation(decision: GateDecision, timeoutMs: Long): ConfirmationResult {
+                val approved = WatchKeyConfirmCoordinator.requestUserConfirmation(this@WatchKeyService, timeoutMs)
                 return ConfirmationResult(
                     approved = approved,
                     responseFlags = if (approved) WatchKeyVaultKeyManager.FLAG_USER_CONFIRMED else 0x00
@@ -679,16 +688,17 @@ class WatchKeyService : Service() {
             Notification.Builder(this)
         }
 
+        val keepAlive = WatchKeyScheduleStore.isKeepAliveEnabled(this)
         val extras = android.os.Bundle().apply {
-            // OPPO ColorOS Watch 官方表盘顶部常驻指示器（Indicator）
-            putBoolean("show_heytap_indicator", true)
+            // OPPO ColorOS Watch 官方表盘顶部常驻指示器（Indicator）受后台保活开关控制
+            putBoolean("show_heytap_indicator", keepAlive)
         }
 
         return builder
             .setSmallIcon(R.drawable.ic_indicator_watchkey)
             .setContentTitle("WatchKey")
             .setContentText(message)
-            .setCategory(Notification.CATEGORY_WORKOUT)
+            .setCategory(if (keepAlive) Notification.CATEGORY_WORKOUT else Notification.CATEGORY_SERVICE)
             .setExtras(extras)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -735,6 +745,7 @@ class WatchKeyService : Service() {
         const val ACTION_START = "com.watchkey.app.action.START_BROADCAST"
         const val ACTION_STOP = "com.watchkey.app.action.STOP_BROADCAST"
         const val ACTION_EMERGENCY_DISABLE = "com.watchkey.app.action.EMERGENCY_DISABLE"
+        const val ACTION_REFRESH_KEEP_ALIVE = "com.watchkey.app.action.REFRESH_KEEP_ALIVE"
         const val ACTION_STATUS = "com.watchkey.app.action.BROADCAST_STATUS"
         private const val EMERGENCY_WINDOW_MS = 60_000L
 

@@ -25,5 +25,5 @@ data class ConfirmationResult(
 interface PresenceGate {
     fun canSignBase(): Boolean
     fun evaluateUnwrap(): GateDecision
-    fun requestConfirmation(decision: GateDecision): ConfirmationResult
+    fun requestConfirmation(decision: GateDecision, timeoutMs: Long = 12_000L): ConfirmationResult
 }

@@ -298,6 +298,7 @@ int wmain(int argc, wchar_t* argv[]) {
             policy.maxRttMsSilent = reg.global.maxRttMsSilent;
             policy.maxRttMsConfirmed = reg.global.maxRttMsConfirmed;
             policy.maxRttMsBiometric = reg.global.maxRttMsBiometric;
+            policy.watchConfirmTimeoutMs = std::clamp(reg.global.watchConfirmTimeoutSec, 5, 60) * 1000;
 
             watchkey::vault::AddDeviceSlotWithExistingDevice(client, fromIdPub, newKm, vaultPath, policy);
             std::wcout << L"[OK] Added vault slot for device " << toDeviceW
@@ -332,6 +333,7 @@ int wmain(int argc, wchar_t* argv[]) {
             policy.maxRttMsSilent = maxRttMs;
             policy.maxRttMsConfirmed = reg.global.maxRttMsConfirmed;
             policy.maxRttMsBiometric = reg.global.maxRttMsBiometric;
+            policy.watchConfirmTimeoutMs = std::clamp(reg.global.watchConfirmTimeoutSec, 5, 60) * 1000;
 
             if (!devId.empty()) {
                 const auto* d = reg.FindById(devId);

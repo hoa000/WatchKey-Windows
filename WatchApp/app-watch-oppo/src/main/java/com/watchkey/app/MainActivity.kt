@@ -9,18 +9,26 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.heytap.wearable.support.widget.HeyDialog
 import com.heytap.wearable.support.widget.HeyMainTitleBar
 import com.heytap.wearable.support.widget.HeyShapeButton
 import com.heytap.wearable.support.widget.HeySwitch
+import com.heytap.wearable.support.widget.HeyToast
 import com.watchkey.core.WatchKeyKeyManager
+import com.watchkey.core.WatchKeyScheduleConfig
+import com.watchkey.core.WatchKeyScheduleManager
+import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
 import androidx.core.content.ContextCompat
 
@@ -31,6 +39,10 @@ class MainActivity : Activity() {
     private lateinit var subStatusText: TextView
     private lateinit var startButton: HeyShapeButton
     private lateinit var confirmPopupSwitch: HeySwitch
+    private lateinit var keepAliveSwitch: HeySwitch
+    private lateinit var keepAliveSubText: TextView
+    private lateinit var scheduleSwitch: HeySwitch
+    private lateinit var scheduleRangeText: TextView
     private lateinit var emergencyDisableButton: HeyShapeButton
 
     private var emergencyDialog: HeyDialog? = null
@@ -75,14 +87,74 @@ class MainActivity : Activity() {
         subStatusText = findViewById(R.id.tv_sub_status)
         startButton = findViewById(R.id.btn_start)
         confirmPopupSwitch = findViewById(R.id.switch_confirm_popup)
+        keepAliveSwitch = findViewById(R.id.switch_keep_alive)
+        keepAliveSubText = findViewById(R.id.tv_keep_alive_sub)
+        scheduleSwitch = findViewById(R.id.switch_schedule)
+        scheduleRangeText = findViewById(R.id.tv_schedule_range)
         emergencyDisableButton = findViewById(R.id.btn_emergency_disable)
 
+        // 按实机表盘高度精确锁定首屏与次屏，保证未下滑时不露出下方卡片
+        val screenHeightPx = resources.displayMetrics.heightPixels
+        findViewById<View>(R.id.page_primary).layoutParams =
+            findViewById<View>(R.id.page_primary).layoutParams.apply { height = screenHeightPx }
+        findViewById<View>(R.id.page_secondary).minimumHeight = screenHeightPx
+
         // 支持旋转表冠滚动主页面
-        findViewById<ScrollView>(R.id.main_scroll).requestFocus()
+        val mainScroll = findViewById<ScrollView>(R.id.main_scroll)
+        mainScroll.requestFocus()
+        findViewById<View>(R.id.tv_scroll_hint).setOnClickListener {
+            mainScroll.smoothScrollTo(0, screenHeightPx)
+        }
 
         // 整行卡片点击也可切换解锁确认开关
         findViewById<View>(R.id.row_confirm_popup).setOnClickListener {
             confirmPopupSwitch.isChecked = !confirmPopupSwitch.isChecked
+        }
+
+        // 后台保活开关
+        keepAliveSwitch.isChecked = WatchKeyScheduleStore.isKeepAliveEnabled(this)
+        updateKeepAliveUi()
+        findViewById<View>(R.id.row_keep_alive).setOnClickListener {
+            keepAliveSwitch.isChecked = !keepAliveSwitch.isChecked
+        }
+        keepAliveSwitch.setOnCheckedChangeListener { _, isChecked ->
+            WatchKeyScheduleStore.setKeepAliveEnabled(this, isChecked)
+            updateKeepAliveUi()
+            if (isChecked) {
+                requestIgnoreBatteryOptimizationsIfNeeded()
+            }
+            if (WatchKeyService.runtimeServiceActive) {
+                try {
+                    startService(
+                        Intent(this, WatchKeyService::class.java).apply {
+                            action = WatchKeyService.ACTION_REFRESH_KEEP_ALIVE
+                        }
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // 定时运行总开关与时段设置
+        val initSchedule = WatchKeyScheduleStore.loadSchedule(this)
+        scheduleSwitch.isChecked = initSchedule.enabled
+        renderScheduleUi(initSchedule)
+        findViewById<View>(R.id.row_schedule_toggle).setOnClickListener {
+            scheduleSwitch.isChecked = !scheduleSwitch.isChecked
+        }
+        scheduleSwitch.setOnCheckedChangeListener { _, isChecked ->
+            val updated = WatchKeyScheduleStore.loadSchedule(this).copy(enabled = isChecked)
+            WatchKeyScheduleStore.saveSchedule(this, updated)
+            WatchKeyScheduleManager.syncAlarms(this, WatchKeyScheduleReceiver::class.java)
+            renderScheduleUi(updated)
+            HeyToast.showToast(
+                applicationContext,
+                if (isChecked) "定时已开启 ${updated.formatRange()}" else "定时运行已关闭",
+                Toast.LENGTH_SHORT
+            )
+        }
+        findViewById<View>(R.id.row_schedule_time).setOnClickListener {
+            startActivity(Intent(this, ScheduleTimeActivity::class.java))
         }
 
         val prefs = getSharedPreferences(WatchKeyService.PREFS_NAME, MODE_PRIVATE)
@@ -114,6 +186,10 @@ class MainActivity : Activity() {
         }
 
         renderStatus("已关闭", defaultSubStatus(), false, WatchKeyService.COLOR_GRAY)
+
+        if (intent?.getBooleanExtra("open_schedule", false) == true) {
+            startActivity(Intent(this, ScheduleTimeActivity::class.java))
+        }
     }
 
     override fun onStart() {
@@ -133,6 +209,10 @@ class MainActivity : Activity() {
         receiverRegistered = true
 
         restoreStatus()
+        updateKeepAliveUi()
+        val latestSchedule = WatchKeyScheduleStore.loadSchedule(this)
+        scheduleSwitch.isChecked = latestSchedule.enabled
+        renderScheduleUi(latestSchedule)
     }
 
     override fun onStop() {
@@ -329,6 +409,39 @@ class MainActivity : Activity() {
             .create()
         emergencyDialog = built
         built.show()
+    }
+
+    private fun isIgnoringBatteryOpt(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun updateKeepAliveUi() {
+        val enabled = WatchKeyScheduleStore.isKeepAliveEnabled(this)
+        keepAliveSubText.text = when {
+            !enabled -> "轻量模式 · 更省电"
+            isIgnoringBatteryOpt() -> "强保活 · 已忽略优化"
+            else -> "表盘指示器 · 强保活"
+        }
+    }
+
+    private fun requestIgnoreBatteryOptimizationsIfNeeded() {
+        if (isIgnoringBatteryOpt()) return
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun renderScheduleUi(cfg: WatchKeyScheduleConfig) {
+        scheduleRangeText.text = cfg.formatRange()
     }
 
     private fun triggerEmergencyDisableService() {

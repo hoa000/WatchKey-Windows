@@ -17,132 +17,316 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
-        android:paddingBottom="44dp">
+        android:orientation="vertical">
 
-        <!-- OPPO 官方圆表标题栏（含弧形时间） -->
-        <com.heytap.wearable.support.widget.HeyMainTitleBar
-            android:id="@+id/title_bar"
+        <!-- 第一屏：占满完整表盘高度，彻底不露下半截卡片 -->
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:id="@+id/page_primary"
             android:layout_width="match_parent"
-            android:layout_height="60dp"
-            app:heyShowClock="true"
-            app:heyText="WatchKey" />
+            android:layout_height="233dp">
 
-        <!-- 状态区：主状态圆点 + 文字 + 副状态（严格在圆屏内切安全区内） -->
-        <LinearLayout
-            android:id="@+id/status_zone"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="28dp"
-            android:layout_marginTop="10dp"
-            android:layout_marginEnd="28dp"
-            android:gravity="center"
-            android:orientation="vertical">
+            <!-- OPPO 官方圆表标题栏（含弧形时间） -->
+            <com.heytap.wearable.support.widget.HeyMainTitleBar
+                android:id="@+id/title_bar"
+                android:layout_width="match_parent"
+                android:layout_height="60dp"
+                app:heyShowClock="true"
+                app:heyText="WatchKey"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toTopOf="parent" />
 
+            <!-- 状态区：主状态圆点 + 文字 + 副状态（圆屏内切安全区） -->
             <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="24dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:id="@+id/status_zone"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="28dp"
+                android:layout_marginTop="8dp"
+                android:layout_marginEnd="28dp"
+                android:gravity="center"
+                android:orientation="vertical"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/title_bar">
 
-                <View
-                    android:id="@+id/view_status_dot"
-                    android:layout_width="8dp"
-                    android:layout_height="8dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_status_dot" />
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="24dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:id="@+id/view_status_dot"
+                        android:layout_width="8dp"
+                        android:layout_height="8dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_status_dot" />
+
+                    <TextView
+                        android:id="@+id/tv_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:fontFamily="oplus-sans-3-medium"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:text="已关闭"
+                        android:textColor="#FFFFFF"
+                        android:textSize="@dimen/hey_s_title" />
+                </LinearLayout>
 
                 <TextView
-                    android:id="@+id/tv_status"
-                    android:layout_width="wrap_content"
+                    android:id="@+id/tv_sub_status"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:fontFamily="oplus-sans-3-medium"
+                    android:fontFamily="oplus-sans-3"
+                    android:gravity="center"
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:singleLine="true"
-                    android:text="已关闭"
-                    android:textColor="#FFFFFF"
-                    android:textSize="@dimen/hey_s_title" />
+                    android:text="未运行"
+                    android:textColor="#9A9A9A"
+                    android:textSize="@dimen/hey_s_desription" />
             </LinearLayout>
 
+            <!-- 首屏视觉中心主按钮：OPPO 官方圆表按钮 -->
+            <com.heytap.wearable.support.widget.HeyShapeButton
+                android:id="@+id/btn_start"
+                style="@style/HeyRoundButtonTextDefaultStyle"
+                android:layout_width="156dp"
+                android:layout_height="46dp"
+                android:text="开启"
+                app:layout_constraintBottom_toTopOf="@id/tv_scroll_hint"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/status_zone"
+                app:layout_constraintVertical_bias="0.52" />
+
+            <!-- 底部安全区极简下滑提示 -->
             <TextView
-                android:id="@+id/tv_sub_status"
-                android:layout_width="match_parent"
+                android:id="@+id/tv_scroll_hint"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:ellipsize="end"
+                android:layout_marginBottom="14dp"
                 android:fontFamily="oplus-sans-3"
-                android:gravity="center"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:singleLine="true"
-                android:text="未运行"
-                android:textColor="#9A9A9A"
-                android:textSize="@dimen/hey_s_desription" />
+                android:text="下滑更多"
+                android:textColor="#666666"
+                android:textSize="10.5sp"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent" />
+
+        </androidx.constraintlayout.widget.ConstraintLayout>
+
+        <!-- 第二屏：下滑或转表冠后完整进入的设置与紧急操作区 -->
+        <LinearLayout
+            android:id="@+id/page_secondary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_horizontal"
+            android:minHeight="233dp"
+            android:orientation="vertical"
+            android:paddingTop="28dp"
+            android:paddingBottom="48dp">
+
+            <!-- 1. OPPO 官方卡片式「解锁确认」开关 -->
+            <FrameLayout
+                android:id="@+id/row_confirm_popup"
+                android:layout_width="172dp"
+                android:layout_height="52dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <com.heytap.wearable.support.widget.HeyBackgroundView
+                    style="@style/HeyCardBackgroundStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="10dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:fontFamily="oplus-sans-3-medium"
+                        android:maxLines="1"
+                        android:text="解锁确认"
+                        android:textColor="#FFFFFF"
+                        android:textSize="@dimen/hey_m_desription" />
+
+                    <com.heytap.wearable.support.widget.HeySwitch
+                        android:id="@+id/switch_confirm_popup"
+                        style="@style/HeySwitchStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- 2. OPPO 官方卡片式「后台保活」开关 -->
+            <FrameLayout
+                android:id="@+id/row_keep_alive"
+                android:layout_width="172dp"
+                android:layout_height="56dp"
+                android:layout_marginTop="10dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <com.heytap.wearable.support.widget.HeyBackgroundView
+                    style="@style/HeyCardBackgroundStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="end"
+                            android:fontFamily="oplus-sans-3-medium"
+                            android:maxLines="1"
+                            android:text="后台保活"
+                            android:textColor="#FFFFFF"
+                            android:textSize="@dimen/hey_m_desription" />
+
+                        <TextView
+                            android:id="@+id/tv_keep_alive_sub"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:ellipsize="end"
+                            android:fontFamily="oplus-sans-3"
+                            android:maxLines="1"
+                            android:text="表盘指示器 · 强保活"
+                            android:textColor="#9A9A9A"
+                            android:textSize="10.5sp" />
+                    </LinearLayout>
+
+                    <com.heytap.wearable.support.widget.HeySwitch
+                        android:id="@+id/switch_keep_alive"
+                        style="@style/HeySwitchStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- 3. OPPO 官方卡片式「定时运行」开关（简洁单行，下方已有独立运行时段卡片） -->
+            <FrameLayout
+                android:id="@+id/row_schedule_toggle"
+                android:layout_width="172dp"
+                android:layout_height="52dp"
+                android:layout_marginTop="10dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <com.heytap.wearable.support.widget.HeyBackgroundView
+                    style="@style/HeyCardBackgroundStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="10dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:fontFamily="oplus-sans-3-medium"
+                        android:maxLines="1"
+                        android:text="定时运行"
+                        android:textColor="#FFFFFF"
+                        android:textSize="@dimen/hey_m_desription" />
+
+                    <com.heytap.wearable.support.widget.HeySwitch
+                        android:id="@+id/switch_schedule"
+                        style="@style/HeySwitchStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- 4. OPPO 官方卡片式「定时时段设置」入口 -->
+            <FrameLayout
+                android:id="@+id/row_schedule_time"
+                android:layout_width="172dp"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <com.heytap.wearable.support.widget.HeyBackgroundView
+                    style="@style/HeyCardBackgroundStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:fontFamily="oplus-sans-3-medium"
+                        android:text="运行时段"
+                        android:textColor="#FFFFFF"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tv_schedule_range"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="oplus-sans-data-medium"
+                        android:text="08:30 - 23:00"
+                        android:textColor="#1F8AFD"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- 5. OPPO 官方警戒红「紧急解除 PC」按钮 -->
+            <com.heytap.wearable.support.widget.HeyShapeButton
+                android:id="@+id/btn_emergency_disable"
+                style="@style/HeyRoundButtonTextDefaultStyle"
+                android:layout_width="172dp"
+                android:layout_height="44dp"
+                android:layout_marginTop="14dp"
+                android:backgroundTint="@color/hey_color_waring"
+                android:text="紧急解除 PC"
+                android:textColor="#FFFFFF" />
+
         </LinearLayout>
-
-        <!-- 首屏视觉中心主按钮：OPPO 官方圆表按钮 -->
-        <com.heytap.wearable.support.widget.HeyShapeButton
-            android:id="@+id/btn_start"
-            style="@style/HeyRoundButtonTextDefaultStyle"
-            android:layout_width="156dp"
-            android:layout_height="46dp"
-            android:layout_marginTop="20dp"
-            android:text="开启" />
-
-        <!-- 下划区域：OPPO 官方卡片式「解锁确认」开关 -->
-        <FrameLayout
-            android:id="@+id/row_confirm_popup"
-            android:layout_width="172dp"
-            android:layout_height="52dp"
-            android:layout_marginTop="28dp"
-            android:clickable="true"
-            android:focusable="true">
-
-            <com.heytap.wearable.support.widget.HeyBackgroundView
-                style="@style/HeyCardBackgroundStyle"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="14dp"
-                android:paddingEnd="10dp">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:fontFamily="oplus-sans-3-medium"
-                    android:maxLines="1"
-                    android:text="解锁确认"
-                    android:textColor="#FFFFFF"
-                    android:textSize="@dimen/hey_m_desription" />
-
-                <com.heytap.wearable.support.widget.HeySwitch
-                    android:id="@+id/switch_confirm_popup"
-                    style="@style/HeySwitchStyle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" />
-            </LinearLayout>
-        </FrameLayout>
-
-        <!-- 下划区域：OPPO 官方警戒红「紧急解除 PC」按钮（点击弹出 HeyDialog） -->
-        <com.heytap.wearable.support.widget.HeyShapeButton
-            android:id="@+id/btn_emergency_disable"
-            style="@style/HeyRoundButtonTextDefaultStyle"
-            android:layout_width="172dp"
-            android:layout_height="44dp"
-            android:layout_marginTop="12dp"
-            android:backgroundTint="@color/hey_color_waring"
-            android:text="紧急解除 PC"
-            android:textColor="#FFFFFF" />
 
     </LinearLayout>
 </ScrollView>

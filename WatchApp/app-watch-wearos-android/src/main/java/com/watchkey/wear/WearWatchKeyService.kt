@@ -24,6 +24,7 @@ import com.watchkey.core.PresenceGate
 import com.watchkey.core.RfcommPeerEvent
 import com.watchkey.core.WatchKeyBleAdvertiser
 import com.watchkey.core.WatchKeyRfcommServer
+import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
 
 /**
@@ -88,11 +89,17 @@ class WearWatchKeyService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_REFRESH_KEEP_ALIVE) {
+            return if (WatchKeyScheduleStore.isKeepAliveEnabled(this)) START_STICKY else START_NOT_STICKY
+        }
+
         ensureChannel()
+        val keepAlive = WatchKeyScheduleStore.isKeepAliveEnabled(this)
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("WatchKey")
-            .setContentText("已就绪")
+            .setContentText(if (keepAlive) "强力后台保活运行中" else "已就绪")
+            .setCategory(if (keepAlive) Notification.CATEGORY_WORKOUT else Notification.CATEGORY_SERVICE)
             .setOngoing(true)
             .build()
 
@@ -109,7 +116,7 @@ class WearWatchKeyService : Service() {
         }
 
         startSensorAndBle()
-        return START_STICKY
+        return if (keepAlive) START_STICKY else START_NOT_STICKY
     }
 
     private fun isChargingNow(): Boolean {
@@ -190,8 +197,8 @@ class WearWatchKeyService : Service() {
                 }
             }
 
-            override fun requestConfirmation(decision: GateDecision): ConfirmationResult {
-                val ok = WearConfirmCoordinator.requestUserConfirmation(this@WearWatchKeyService)
+            override fun requestConfirmation(decision: GateDecision, timeoutMs: Long): ConfirmationResult {
+                val ok = WearConfirmCoordinator.requestUserConfirmation(this@WearWatchKeyService, timeoutMs)
                 return ConfirmationResult(ok, if (ok) WatchKeyVaultKeyManager.FLAG_USER_CONFIRMED else 0x00)
             }
         }
@@ -325,6 +332,7 @@ class WearWatchKeyService : Service() {
         const val ACTION_START = "com.watchkey.wear.START"
         const val ACTION_STOP = "com.watchkey.wear.STOP"
         const val ACTION_EMERGENCY_DISABLE = "com.watchkey.wear.EMERGENCY_DISABLE"
+        const val ACTION_REFRESH_KEEP_ALIVE = "com.watchkey.wear.REFRESH_KEEP_ALIVE"
         const val ACTION_STATUS = "com.watchkey.wear.STATUS"
         private const val EMERGENCY_WINDOW_MS = 60_000L
         const val EXTRA_RUNNING = "extra_running"

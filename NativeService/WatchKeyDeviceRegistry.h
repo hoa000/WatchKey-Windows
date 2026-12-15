@@ -24,6 +24,7 @@ struct GlobalSettings {
     int maxRttMsSilent = 2000;
     int maxRttMsConfirmed = 15000;
     int maxRttMsBiometric = 20000;
+    int watchConfirmTimeoutSec = 12;
     std::wstring vaultPath = WATCHKEY_VAULT_PATH;
     std::wstring pcKeyPath = WATCHKEY_PC_KEY_PATH;
     std::wstring logPath = WATCHKEY_SERVICE_LOG;
@@ -236,7 +237,8 @@ inline std::string SerializeRegistryJson(const DeviceRegistry& reg) {
     os << "    \"grant_ttl_sec\": " << reg.global.grantTtlSec << ",\n";
     os << "    \"max_rtt_ms_silent\": " << reg.global.maxRttMsSilent << ",\n";
     os << "    \"max_rtt_ms_confirmed\": " << reg.global.maxRttMsConfirmed << ",\n";
-    os << "    \"max_rtt_ms_biometric\": " << reg.global.maxRttMsBiometric << "\n";
+    os << "    \"max_rtt_ms_biometric\": " << reg.global.maxRttMsBiometric << ",\n";
+    os << "    \"watch_confirm_timeout_sec\": " << reg.global.watchConfirmTimeoutSec << "\n";
     os << "  },\n";
     os << "  \"devices\": [\n";
     for (size_t i = 0; i < reg.devices.size(); ++i) {
@@ -301,6 +303,7 @@ inline DeviceRegistry ParseRegistryJson(const std::string& jsonText) {
                         else if (gk == "max_rtt_ms_silent") reg.global.maxRttMsSilent = std::max(500, jp.ParseInt());
                         else if (gk == "max_rtt_ms_confirmed") reg.global.maxRttMsConfirmed = std::max(2000, jp.ParseInt());
                         else if (gk == "max_rtt_ms_biometric") reg.global.maxRttMsBiometric = std::max(2000, jp.ParseInt());
+                        else if (gk == "watch_confirm_timeout_sec") reg.global.watchConfirmTimeoutSec = std::clamp(jp.ParseInt(), 5, 60);
                         else jp.SkipValue();
                         if (jp.Consume('}')) break;
                         if (!jp.Consume(',')) throw std::runtime_error("global expected ',' or '}'");

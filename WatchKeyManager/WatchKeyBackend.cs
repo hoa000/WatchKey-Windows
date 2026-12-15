@@ -26,6 +26,7 @@ public sealed class WatchKeyConfig
     public int RetryCooldownSec { get; set; } = 3;
     public int GrantTtlSec { get; set; } = 15;
     public int MaxRttMs { get; set; } = 2000;
+    public int WatchConfirmTimeoutSec { get; set; } = 12;
     public bool AutoLock { get; set; } = false;
     public bool AutoSubmit { get; set; } = true;
     public string IdPubPath { get; set; } = @"C:\ProgramData\WatchKey\watchkey_public_key.der";
@@ -75,6 +76,7 @@ public sealed class WatchKeyGlobalSettings
     [JsonPropertyName("max_rtt_ms_silent")] public int MaxRttMsSilent { get; set; } = 2000;
     [JsonPropertyName("max_rtt_ms_confirmed")] public int MaxRttMsConfirmed { get; set; } = 15000;
     [JsonPropertyName("max_rtt_ms_biometric")] public int MaxRttMsBiometric { get; set; } = 20000;
+    [JsonPropertyName("watch_confirm_timeout_sec")] public int WatchConfirmTimeoutSec { get; set; } = 12;
 }
 
 public sealed class WatchKeyDeviceEntry

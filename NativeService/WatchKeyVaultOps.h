@@ -218,6 +218,7 @@ struct UnwrapPolicyLimits {
     int64_t maxRttMsSilent = 2000;
     int64_t maxRttMsConfirmed = kConfirmedMaxRttMs;
     int64_t maxRttMsBiometric = kBiometricMaxRttMs;
+    int watchConfirmTimeoutMs = 12000;
 };
 
 struct UnwrapResult {
@@ -264,11 +265,14 @@ inline watchkey::crypto::SecureBytes UnwrapDekWithDevice(
     pcPrivBlob.Wipe();
 
     std::vector<uint8_t> payload;
-    payload.reserve(16 + 65 + 256 + 64);
+    payload.reserve(16 + 65 + 256 + 64 + 2);
     payload.insert(payload.end(), nonce.begin(), nonce.end());
     payload.insert(payload.end(), pcEphPub.begin(), pcEphPub.end());
     payload.insert(payload.end(), wrappedDek.begin(), wrappedDek.end());
     payload.insert(payload.end(), pcSigRaw64.begin(), pcSigRaw64.end());
+    uint16_t confirmTimeoutMs = static_cast<uint16_t>(std::clamp(policy.watchConfirmTimeoutMs, 3000, 60000));
+    payload.push_back(static_cast<uint8_t>((confirmTimeoutMs >> 8) & 0xFF));
+    payload.push_back(static_cast<uint8_t>(confirmTimeoutMs & 0xFF));
 
     auto ex = transport.Exchange(kWatchKeyOpUnwrap, payload, 0);
     if (!ex.ok) {
@@ -317,10 +321,11 @@ inline watchkey::crypto::SecureBytes UnwrapDekWithDevice(
     }
 
     int64_t effectiveMaxRtt = policy.maxRttMsSilent;
+    int64_t minConfirmedRtt = static_cast<int64_t>(std::clamp(policy.watchConfirmTimeoutMs, 3000, 60000)) + 3000;
     if (outBiometricConfirmed) {
-        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, policy.maxRttMsBiometric);
+        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, std::max<int64_t>(policy.maxRttMsBiometric, minConfirmedRtt));
     } else if (outUserConfirmed) {
-        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, policy.maxRttMsConfirmed);
+        effectiveMaxRtt = std::max<int64_t>(effectiveMaxRtt, std::max<int64_t>(policy.maxRttMsConfirmed, minConfirmedRtt));
     }
     if (effectiveMaxRtt > 0 && ex.rttMs > effectiveMaxRtt) {
         throw std::runtime_error(

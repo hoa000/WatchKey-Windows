@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black"
+    tools:theme="@style/HeytapTheme">
+
+    <!-- 顶部紧凑居中标题 -->
+    <TextView
+        android:id="@+id/tv_schedule_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:fontFamily="oplus-sans-3-medium"
+        android:includeFontPadding="false"
+        android:text="开启时间"
+        android:textColor="#FFFFFF"
+        android:textSize="13.5sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- OPPO 手表闹钟同款滚轮时间选择器（100% 原始数字大小，无缩放） -->
+    <com.heytap.wearable.support.widget.HeyTimePicker
+        android:id="@+id/hey_time_picker"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constrainedHeight="true"
+        app:layout_constraintBottom_toTopOf="@id/btn_schedule_next"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/tv_schedule_title" />
+
+    <!-- 标准官方胶囊按钮：贴合底部圆弧，完整不裁切 -->
+    <com.heytap.wearable.support.widget.HeyShapeButton
+        android:id="@+id/btn_schedule_next"
+        style="@style/HeySmallShapeButtonStyle"
+        android:layout_width="120dp"
+        android:layout_height="40dp"
+        android:elevation="6dp"
+        android:text="下一步"
+        app:layout_constraintBottom_toTopOf="@id/bottom_safe_spacer"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
+    <!-- 底部紧凑安全留白（20dp = 40px，贴近圆弧又不切角） -->
+    <Space
+        android:id="@+id/bottom_safe_spacer"
+        android:layout_width="0dp"
+        android:layout_height="20dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>

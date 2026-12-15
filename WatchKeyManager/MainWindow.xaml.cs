@@ -128,6 +128,7 @@ public partial class MainWindow : FluentWindow
             RetryCooldownSec = _reg.Global.RetryCooldownSec,
             GrantTtlSec = _reg.Global.GrantTtlSec,
             MaxRttMs = _reg.Global.MaxRttMsSilent,
+            WatchConfirmTimeoutSec = Math.Clamp(_reg.Global.WatchConfirmTimeoutSec, 5, 60),
             AutoLock = _reg.Global.AutoLock,
             AutoSubmit = _reg.Global.AutoSubmit
         };
@@ -135,6 +136,7 @@ public partial class MainWindow : FluentWindow
         TglAutoLock.IsChecked = _cfg.AutoLock;
         TglAutoSubmit.IsChecked = _cfg.AutoSubmit;
         NumHomePostLock.Value = _cfg.PostLockCooldownSec;
+        NumHomeConfirmTimeout.Value = _cfg.WatchConfirmTimeoutSec;
 
         SldNear.Value = _cfg.NearRssi;
         NumNear.Value = _cfg.NearRssi;
@@ -179,6 +181,7 @@ public partial class MainWindow : FluentWindow
         _cfg.GrantTtlSec = (int)(NumGrantTtl.Value ?? 15);
         _cfg.MaxRttMs = (int)(NumMaxRtt.Value ?? 2000);
         _cfg.PostLockCooldownSec = (int)(NumHomePostLock.Value ?? 5);
+        _cfg.WatchConfirmTimeoutSec = Math.Clamp((int)(NumHomeConfirmTimeout.Value ?? 12), 5, 60);
         _cfg.AutoLock = TglAutoLock.IsChecked == true;
         _cfg.AutoSubmit = TglAutoSubmit.IsChecked == true;
     }
@@ -402,6 +405,8 @@ public partial class MainWindow : FluentWindow
             _reg.Global.RetryCooldownSec = _cfg.RetryCooldownSec;
             _reg.Global.GrantTtlSec = _cfg.GrantTtlSec;
             _reg.Global.MaxRttMsSilent = _cfg.MaxRttMs;
+            _reg.Global.WatchConfirmTimeoutSec = Math.Clamp(_cfg.WatchConfirmTimeoutSec, 5, 60);
+            _reg.Global.MaxRttMsConfirmed = Math.Max(15000, _reg.Global.WatchConfirmTimeoutSec * 1000 + 3000);
 
             var dev = GetSelectedDevice();
             if (dev != null)
@@ -617,6 +622,13 @@ public partial class MainWindow : FluentWindow
         if (_loadingUi || sender is not NumberBox nb || nb.Value == null) return;
         _cfg.PostLockCooldownSec = (int)Math.Round(nb.Value.Value);
         SaveConfigAndRestartSilent("等待时间已更新");
+    }
+
+    private void HomeConfirmTimeout_ValueChanged(object sender, RoutedEventArgs args)
+    {
+        if (_loadingUi || sender is not NumberBox nb || nb.Value == null) return;
+        _cfg.WatchConfirmTimeoutSec = Math.Clamp((int)Math.Round(nb.Value.Value), 5, 60);
+        SaveConfigAndRestartSilent("手表确认超时已更新");
     }
 
     private void TglAutoStart_Click(object sender, RoutedEventArgs e)

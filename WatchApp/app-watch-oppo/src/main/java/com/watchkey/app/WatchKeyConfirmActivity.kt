@@ -68,9 +68,10 @@ object WatchKeyConfirmCoordinator {
     private var activeResolved = AtomicBoolean(false)
 
     /**
-     * 阻塞当前工作线程等待用户在手表通知上点击「同意 / 拒绝」（最多 12 秒）。
+     * 阻塞当前工作线程等待用户在手表通知上点击「同意 / 拒绝」（超时时间由 PC 端传入，默认 12 秒）。
      */
-    fun requestUserConfirmation(context: Context): Boolean {
+    fun requestUserConfirmation(context: Context, timeoutMs: Long = CONFIRM_TIMEOUT_MS): Boolean {
+        val effectiveTimeoutMs = timeoutMs.coerceIn(3_000L, 60_000L)
         val appCtx = context.applicationContext
         val reqId = requestSeq.incrementAndGet()
         val latch = CountDownLatch(1)
@@ -86,7 +87,7 @@ object WatchKeyConfirmCoordinator {
         try {
             ensureConfirmChannel(appCtx)
             vibratePrompt(appCtx)
-            postConfirmNotification(appCtx, reqId)
+            postConfirmNotification(appCtx, reqId, effectiveTimeoutMs)
         } catch (e: Exception) {
             Log.e(TAG, "无法发送解锁确认通知", e)
             resolve(reqId, false)
@@ -95,13 +96,13 @@ object WatchKeyConfirmCoordinator {
 
         return try {
             val completed = try {
-                latch.await(CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                latch.await(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 false
             }
 
             if (!completed) {
-                Log.w(TAG, "手表解锁确认超时（${CONFIRM_TIMEOUT_MS}ms），自动拒绝")
+                Log.w(TAG, "手表解锁确认超时（${effectiveTimeoutMs}ms），自动拒绝")
                 resolve(reqId, false)
                 false
             } else {
@@ -156,7 +157,7 @@ object WatchKeyConfirmCoordinator {
     }
 
     @Suppress("DEPRECATION")
-    private fun postConfirmNotification(context: Context, reqId: Long) {
+    private fun postConfirmNotification(context: Context, reqId: Long, timeoutMs: Long) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
 
         val approveIntent = Intent(context, WatchKeyConfirmReceiver::class.java).apply {
@@ -200,7 +201,7 @@ object WatchKeyConfirmCoordinator {
             .addAction(approveAction)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setTimeoutAfter(CONFIRM_TIMEOUT_MS)
+            builder.setTimeoutAfter(timeoutMs)
         }
 
         nm.notify(CONFIRM_NOTIFICATION_ID, builder.build())
