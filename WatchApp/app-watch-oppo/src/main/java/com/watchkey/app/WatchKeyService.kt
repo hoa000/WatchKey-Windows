@@ -688,18 +688,12 @@ class WatchKeyService : Service() {
             Notification.Builder(this)
         }
 
-        val keepAlive = WatchKeyScheduleStore.isKeepAliveEnabled(this)
-        val extras = android.os.Bundle().apply {
-            // OPPO ColorOS Watch 官方表盘顶部常驻指示器（Indicator）受后台保活开关控制
-            putBoolean("show_heytap_indicator", keepAlive)
-        }
-
         return builder
             .setSmallIcon(R.drawable.ic_indicator_watchkey)
             .setContentTitle("WatchKey")
             .setContentText(message)
-            .setCategory(if (keepAlive) Notification.CATEGORY_WORKOUT else Notification.CATEGORY_SERVICE)
-            .setExtras(extras)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setPriority(Notification.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)

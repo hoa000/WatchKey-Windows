@@ -99,8 +99,11 @@ class WearWatchKeyService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("WatchKey")
             .setContentText(if (keepAlive) "强力后台保活运行中" else "已就绪")
-            .setCategory(if (keepAlive) Notification.CATEGORY_WORKOUT else Notification.CATEGORY_SERVICE)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setPriority(Notification.PRIORITY_LOW)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
