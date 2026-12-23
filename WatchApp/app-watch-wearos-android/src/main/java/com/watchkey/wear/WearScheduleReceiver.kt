@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.watchkey.core.WatchKeyNotifications
 import com.watchkey.core.WatchKeyScheduleManager
 
 class WearScheduleReceiver : BroadcastReceiver() {
@@ -16,7 +17,14 @@ class WearScheduleReceiver : BroadcastReceiver() {
                         context,
                         Intent(context, WearWatchKeyService::class.java).setAction(WearWatchKeyService.ACTION_START)
                     )
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    WatchKeyNotifications.showStartFailure(
+                        context = context,
+                        smallIconRes = android.R.drawable.stat_sys_data_bluetooth,
+                        launchActivityClass = WearMainActivity::class.java,
+                        title = "定时启动失败",
+                        detail = e.message ?: "系统禁止后台拉起服务，请检查电池优化与权限"
+                    )
                 }
                 WatchKeyScheduleManager.syncAlarms(context, WearScheduleReceiver::class.java)
             }
@@ -34,6 +42,7 @@ class WearScheduleReceiver : BroadcastReceiver() {
             }
 
             Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 WatchKeyScheduleManager.syncAlarms(context, WearScheduleReceiver::class.java)

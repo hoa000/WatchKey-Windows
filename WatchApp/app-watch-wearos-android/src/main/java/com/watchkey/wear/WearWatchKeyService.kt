@@ -23,6 +23,7 @@ import com.watchkey.core.GateDecision
 import com.watchkey.core.PresenceGate
 import com.watchkey.core.RfcommPeerEvent
 import com.watchkey.core.WatchKeyBleAdvertiser
+import com.watchkey.core.WatchKeyNotifications
 import com.watchkey.core.WatchKeyRfcommServer
 import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
@@ -141,9 +142,34 @@ class WearWatchKeyService : Service() {
         }
 
         val btMgr = getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager
-        val adv = btMgr?.adapter?.bluetoothLeAdvertiser
+        val adapter = btMgr?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            val reason = "请先打开手表蓝牙"
+            android.util.Log.e("WearWatchKeyService", "服务启动失败：$reason")
+            WatchKeyNotifications.showStartFailure(
+                context = this,
+                smallIconRes = android.R.drawable.stat_sys_data_bluetooth,
+                launchActivityClass = WearMainActivity::class.java,
+                title = "服务启动失败",
+                detail = reason
+            )
+            publishState(false, "蓝牙未开", reason, COLOR_RED)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        val adv = adapter.bluetoothLeAdvertiser
         if (adv == null) {
-            publishState(false, "蓝牙未开", "请先打开蓝牙", COLOR_RED)
+            val reason = "当前设备不支持 BLE 广播"
+            android.util.Log.e("WearWatchKeyService", "服务启动失败：$reason")
+            WatchKeyNotifications.showStartFailure(
+                context = this,
+                smallIconRes = android.R.drawable.stat_sys_data_bluetooth,
+                launchActivityClass = WearMainActivity::class.java,
+                title = "服务启动失败",
+                detail = reason
+            )
+            publishState(false, "启动失败", reason, COLOR_RED)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -155,10 +181,20 @@ class WearWatchKeyService : Service() {
             isEmergencyDisable = isEmergencyDisablePending(),
             onSuccess = {
                 isRunning = true
+                WatchKeyNotifications.cancelStartFailure(this)
                 startRfcomm()
                 publishCurrentState()
             },
             onFailure = { code ->
+                val detail = "BLE 广播失败，错误码 $code"
+                android.util.Log.e("WearWatchKeyService", detail)
+                WatchKeyNotifications.showStartFailure(
+                    context = this,
+                    smallIconRes = android.R.drawable.stat_sys_data_bluetooth,
+                    launchActivityClass = WearMainActivity::class.java,
+                    title = "服务启动失败",
+                    detail = detail
+                )
                 publishState(false, "广播失败", "错误码 $code", COLOR_RED)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()

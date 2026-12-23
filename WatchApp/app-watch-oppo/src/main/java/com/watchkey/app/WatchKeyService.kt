@@ -31,6 +31,7 @@ import com.watchkey.core.PresenceGate
 import com.watchkey.core.RfcommPeerEvent
 import com.watchkey.core.WatchKeyBleAdvertiser
 import com.watchkey.core.WatchKeyKeyManager
+import com.watchkey.core.WatchKeyNotifications
 import com.watchkey.core.WatchKeyRfcommServer
 import com.watchkey.core.WatchKeyScheduleStore
 import com.watchkey.core.WatchKeyVaultKeyManager
@@ -190,7 +191,7 @@ class WatchKeyService : Service() {
 
         if (intent?.action == ACTION_EMERGENCY_DISABLE) {
             if (!promoteToForeground()) {
-                publishState(false, "启动失败", "请检查通知权限", COLOR_RED)
+                failWithoutForeground("启动失败", "前台服务通知创建失败，请检查通知权限")
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
@@ -204,7 +205,7 @@ class WatchKeyService : Service() {
         }
 
         if (!promoteToForeground()) {
-            publishState(false, "启动失败", "请检查通知权限", COLOR_RED)
+            failWithoutForeground("启动失败", "前台服务通知创建失败，请检查通知权限")
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -229,7 +230,8 @@ class WatchKeyService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("WatchKeyService", "startForeground 失败：${e.message}", e)
             false
         }
     }
@@ -300,6 +302,7 @@ class WatchKeyService : Service() {
                     isStarting = false
                     isServiceActive = true
                     isPausedForOffWrist = false
+                    WatchKeyNotifications.cancelStartFailure(this)
 
                     startPresenceGating()
                     startRfcommServer()
@@ -332,7 +335,27 @@ class WatchKeyService : Service() {
         return advertiseGranted && connectGranted
     }
 
+    private fun failWithoutForeground(title: String, detail: String) {
+        Log.e("WatchKeyService", "服务启动失败（未进入前台）：$title - $detail")
+        publishState(false, title, detail, COLOR_RED)
+        WatchKeyNotifications.showStartFailure(
+            context = this,
+            smallIconRes = R.drawable.ic_indicator_watchkey,
+            launchActivityClass = MainActivity::class.java,
+            title = "服务启动失败",
+            detail = "$title：$detail"
+        )
+    }
+
     private fun failAndStop(title: String, detail: String = "请检查蓝牙与权限") {
+        Log.e("WatchKeyService", "服务启动失败并停止：$title - $detail")
+        WatchKeyNotifications.showStartFailure(
+            context = this,
+            smallIconRes = R.drawable.ic_indicator_watchkey,
+            launchActivityClass = MainActivity::class.java,
+            title = "服务启动失败",
+            detail = if (detail.isBlank()) title else "$title（$detail）"
+        )
         stopAllInternal()
         publishState(false, title, detail, COLOR_RED)
         stopForeground(STOP_FOREGROUND_REMOVE)

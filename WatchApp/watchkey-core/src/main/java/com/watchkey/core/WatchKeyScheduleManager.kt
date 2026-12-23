@@ -63,8 +63,10 @@ object WatchKeyScheduleManager {
             if (canExact) {
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
             } else {
+                Log.w(TAG, "精确闹钟无权限（canScheduleExactAlarms=false），降级为 setAndAllowWhileIdle")
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
             }
+            Log.i(TAG, "已注册闹钟 action=$action triggerAt=${cal.time} canExact=$canExact")
         } catch (e: SecurityException) {
             Log.w(TAG, "精确闹钟无权限，降级为 setAndAllowWhileIdle: ${e.message}")
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)

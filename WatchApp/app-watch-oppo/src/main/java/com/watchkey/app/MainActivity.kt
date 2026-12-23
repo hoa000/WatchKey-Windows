@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private var receiverRegistered = false
     private var isBroadcastRunning = false
     private var pendingEmergencyAfterPerm = false
+    private var suppressScheduleListener = false
 
     private val statusReceiver = object : BroadcastReceiver() {
 
@@ -139,14 +140,22 @@ class MainActivity : Activity() {
         val initSchedule = WatchKeyScheduleStore.loadSchedule(this)
         scheduleSwitch.isChecked = initSchedule.enabled
         renderScheduleUi(initSchedule)
+        if (initSchedule.enabled) {
+            // 防止覆盖安装或系统异常清除闹钟后，打开 App 仍处于无闹钟状态
+            WatchKeyScheduleManager.syncAlarms(this, WatchKeyScheduleReceiver::class.java)
+        }
         findViewById<View>(R.id.row_schedule_toggle).setOnClickListener {
             scheduleSwitch.isChecked = !scheduleSwitch.isChecked
         }
         scheduleSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressScheduleListener) return@setOnCheckedChangeListener
             val updated = WatchKeyScheduleStore.loadSchedule(this).copy(enabled = isChecked)
             WatchKeyScheduleStore.saveSchedule(this, updated)
             WatchKeyScheduleManager.syncAlarms(this, WatchKeyScheduleReceiver::class.java)
             renderScheduleUi(updated)
+            if (isChecked) {
+                requestIgnoreBatteryOptimizationsIfNeeded()
+            }
             HeyToast.showToast(
                 applicationContext,
                 if (isChecked) "定时已开启 ${updated.formatRange()}" else "定时运行已关闭",
@@ -211,7 +220,9 @@ class MainActivity : Activity() {
         restoreStatus()
         updateKeepAliveUi()
         val latestSchedule = WatchKeyScheduleStore.loadSchedule(this)
+        suppressScheduleListener = true
         scheduleSwitch.isChecked = latestSchedule.enabled
+        suppressScheduleListener = false
         renderScheduleUi(latestSchedule)
     }
 

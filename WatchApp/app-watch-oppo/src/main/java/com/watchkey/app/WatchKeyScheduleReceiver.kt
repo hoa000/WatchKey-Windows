@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.watchkey.core.WatchKeyNotifications
 import com.watchkey.core.WatchKeyScheduleManager
 
 class WatchKeyScheduleReceiver : BroadcastReceiver() {
@@ -20,6 +21,13 @@ class WatchKeyScheduleReceiver : BroadcastReceiver() {
                     ContextCompat.startForegroundService(context, svc)
                 } catch (e: Exception) {
                     Log.e("WatchKeySchedule", "定时启动服务失败：${e.message}", e)
+                    WatchKeyNotifications.showStartFailure(
+                        context = context,
+                        smallIconRes = R.drawable.ic_indicator_watchkey,
+                        launchActivityClass = MainActivity::class.java,
+                        title = "定时启动失败",
+                        detail = e.message ?: "系统禁止后台拉起服务，请检查电池优化与权限"
+                    )
                 }
                 WatchKeyScheduleManager.syncAlarms(context, WatchKeyScheduleReceiver::class.java)
             }
@@ -39,6 +47,7 @@ class WatchKeyScheduleReceiver : BroadcastReceiver() {
             }
 
             Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 WatchKeyScheduleManager.syncAlarms(context, WatchKeyScheduleReceiver::class.java)
